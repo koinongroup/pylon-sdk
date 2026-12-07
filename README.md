@@ -4,7 +4,7 @@ Connect your application to printers and scales through
 [Pylon](https://pylon.koinon.group/). Use the [direct sender library](pylon/sender/README.md)
 to pair with Pylon and send jobs from your application. To give a cloud application a
 REST API, start with the
-[registry template](https://github.com/synestheticsystems/pylon-registry-template).
+[registry template](https://github.com/koinongroup/pylon-registry-template).
 
 ## Crates
 
@@ -35,7 +35,7 @@ cargo +1.99.1 fmt --all --check
 
 ## Registry settings and limits
 
-Follow the [registry template's setup guide](https://github.com/synestheticsystems/pylon-registry-template)
+Follow the [registry template's setup guide](https://github.com/koinongroup/pylon-registry-template)
 for database initialization, sign-in configuration, deployment and HTTP examples. Keep
 the endpoint and session keys persistent across restarts. Set `PYLON_CATALOG_FILE` to
 your JSON catalog if you need to advertise raw printer-language mappings; without a
