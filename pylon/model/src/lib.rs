@@ -9,7 +9,6 @@ pub mod access;
 pub mod catalog;
 mod device_list;
 pub mod jobs;
-pub mod migration;
 pub mod registry;
 mod temp_event_sync;
 

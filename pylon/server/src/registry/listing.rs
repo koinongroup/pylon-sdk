@@ -1,16 +1,16 @@
 //! What a person or a key reaches, as the scope listing gives it: each scope, the sub-scopes
 //! reached in it, and the stations that serve them with the devices they offer.
 //!
-//! Under koinon/pylon/1 a station's key has one grant here, so each grant is one station. Under
-//! koinon/pylon/2 a station holds a grant for each of the registry's applications it shares with,
+//! Under koinon/pylon/json/2 a station's key has one grant here, so each grant is one station. Under
+//! koinon/pylon/3 a station holds a grant for each of the registry's applications it shares with,
 //! and the listing first keeps the grants of the application the credential acts for
 //! (`Credential::acting`), then lists each station once in each scope those grants serve, naming
 //! in `shares_with` only the applications the credential may see: a caller acting for Acme never
 //! learns of the station's grant for another application, and a station listed for two is not
 //! listed twice.
 
-use ankurah::{Context, EntityId, View};
-use koinon_commons::devices::{DeviceView, MediaView, PrinterView, ScaleView};
+use ankurah::{Context, EntityId};
+use koinon_commons::devices::{Device, MediaView, PrinterView, ScaleView};
 use koinon_pylon_model::registry::ScopeMember;
 use koinon_pylon_protocol::{
     rest::{DeviceKind, ListedDevice, ListedScope, ListedStation, ListedSubScope, LoadedStock, ScopeListing},
@@ -68,18 +68,18 @@ pub(crate) async fn listing(
 /// The devices the station `station` offers and has not retired, in the order of their names.
 /// A device the station has described as neither a printer nor a scale is not listed.
 async fn devices(context: &Context, station: EntityId) -> Result<Vec<ListedDevice>, StoreError> {
-    let found: Vec<DeviceView> = context.fetch(query("station = ?", [station.into()])?).await?;
+    let found = context.fetch::<Device>(query("station = ?", [station.into()])?).await?;
     let mut devices = Vec::with_capacity(found.len());
     for device in found {
-        if is_closed(device.entity())? {
+        if is_closed(device.cast())? {
             continue;
         }
         let (id, name) = (device.id().to_base64(), device.name()?);
-        if let Some(printer) = component::<PrinterView>(device.entity())? {
-            let media = component::<MediaView>(device.entity())?.map(|media| loaded_stock(&media)).transpose()?.flatten();
+        if let Some(printer) = component::<PrinterView>(device.cast())? {
+            let media = component::<MediaView>(device.cast())?.map(|media| loaded_stock(&media)).transpose()?.flatten();
             let (driver, document_formats) = (Some(printer.driver()?), Some(printer.document_formats()?));
             devices.push(ListedDevice { id, name, kind: DeviceKind::Printer, driver, document_formats, media });
-        } else if component::<ScaleView>(device.entity())?.is_some() {
+        } else if component::<ScaleView>(device.cast())?.is_some() {
             devices.push(ListedDevice { id, name, kind: DeviceKind::Scale, driver: None, document_formats: None, media: None });
         }
     }

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ankurah::{storage::StorageEngine, Context, Node};
-use ankurah_jwt_auth::{AuthError, JwtAgent, JwtContext, JwtKeys, JwtVerificationKeyView, PolicyConfig, SigningKeys};
+use ankurah_jwt_auth::{AuthError, JwtAgent, JwtContext, JwtKeys, JwtVerificationKey, PolicyConfig, SigningKeys};
 
 use crate::records::StoreError;
 
@@ -46,7 +46,7 @@ where
     // The node waits for a stored policy before it takes any context's request, so this reads
     // through a context made before then, as the agent itself does.
     let context = Context::new_weak(node, JwtContext::system());
-    let stored_keys: Vec<JwtVerificationKeyView> = context.fetch("true").await.map_err(StoreError::from)?;
+    let stored_keys = context.fetch::<JwtVerificationKey>("true").await.map_err(StoreError::from)?;
     if !stored_keys.is_empty() {
         node.wait_ready().await.map_err(|error| PolicyError::NotStored(error.into()))?;
         let verifying_key = session_keys.public_key_pem()?;
@@ -119,11 +119,11 @@ impl<'a> Grants<'a> {
 mod tests {
     use super::*;
     use crate::{node::open, test_keys};
-    use ankurah_jwt_auth::{ModelPolicyView, RuleStatus};
+    use ankurah_jwt_auth::{ModelPolicy, RuleStatus};
     use ankurah_storage_sqlite::SqliteStorageEngine;
 
     async fn active_rules(context: &Context) -> usize {
-        let rules: Vec<ModelPolicyView> = context.fetch("true").await.unwrap();
+        let rules = context.fetch::<ModelPolicy>("true").await.unwrap();
         rules.iter().filter(|rule| rule.status().unwrap() == RuleStatus::Active).count()
     }
 
@@ -132,7 +132,7 @@ mod tests {
     #[tokio::test]
     async fn every_collection_of_the_policy_file_binds_to_a_model_of_the_seeded_node() {
         let (_node, context) = crate::node::tests::opened().await;
-        let rules: Vec<ModelPolicyView> = context.fetch("true").await.unwrap();
+        let rules = context.fetch::<ModelPolicy>("true").await.unwrap();
         assert_eq!(rules.len(), super::rules().unwrap().collections.len());
         for rule in rules {
             assert!(rule.model().unwrap().id().is_some(), "{} names no model of the node", rule.label().unwrap());
@@ -145,11 +145,11 @@ mod tests {
         let path = directory.path().join("server.sqlite");
         let keys = test_keys::session_keys();
         let (node, context) = open(SqliteStorageEngine::open(&path).await.unwrap(), &keys).await.unwrap();
-        let first = context.fetch::<ModelPolicyView>("true").await.unwrap().len();
+        let first = context.fetch::<ModelPolicy>("true").await.unwrap().len();
         drop((context, node));
 
         let (node, context) = open(SqliteStorageEngine::open(&path).await.unwrap(), &keys).await.unwrap();
-        assert_eq!(context.fetch::<ModelPolicyView>("true").await.unwrap().len(), first, "the same policy again writes no rule");
+        assert_eq!(context.fetch::<ModelPolicy>("true").await.unwrap().len(), first, "the same policy again writes no rule");
         drop((context, node));
 
         // The server's next start, with one collection gone from its policy file.
@@ -158,7 +158,6 @@ mod tests {
         let agent = JwtAgent::new_ephemeral();
         agent.set_keys(JwtKeys::Signing(keys.clone()));
         let node = Node::new_durable(std::sync::Arc::new(SqliteStorageEngine::open(&path).await.unwrap()), agent.clone());
-        node.system.wait_system_ready().await.unwrap();
         install(&agent, &node, &keys, &changed).await.unwrap();
         let context = node.context_async(JwtContext::system()).await.unwrap();
         assert_eq!(active_rules(&context).await, first - 1, "the changed rules replace the stored ones");
@@ -171,16 +170,18 @@ mod tests {
     async fn a_person_reads_their_own_membership_and_principal_every_scope_and_no_api_key() {
         use crate::registry::{keys, scopes};
         use ankurah::property::Ref;
-        use ankurah_commons::identity::{Principal, PrincipalKind, PrincipalView};
+        use ankurah_commons::identity::{Principal, PrincipalKind};
         use ankurah_jwt_auth::JwtClaims;
         use koinon_pylon_model::{
-            access::{ApiKeyView, MembershipView},
-            registry::{ScopeMember, ScopeView},
+            access::{ApiKey, Membership},
+            registry::{Scope, ScopeMember},
         };
         use koinon_pylon_protocol::Name;
 
         let (node, context) = crate::node::tests::opened().await;
         let transaction = context.begin();
+        use ankurah_commons::records::Title;
+        transaction.create(&Title { title: "Private".into() }).await.unwrap();
         let principal = |name: &str| Principal { kind: PrincipalKind::Human, handle: name.into(), display_name: name.into() };
         let person = transaction.create(&principal("Ada")).await.unwrap().id();
         let other = transaction.create(&principal("Grace")).await.unwrap().id();
@@ -199,12 +200,13 @@ mod tests {
         let token = test_keys::session_keys().sign(&claims, ankurah_jwt_auth::Duration::from_hours(1)).unwrap();
         let as_person = node.context_async(JwtContext::from_claims(claims, token)).await.unwrap();
 
-        let memberships: Vec<MembershipView> = as_person.fetch("true").await.unwrap();
-        assert_eq!(memberships.iter().map(|membership| membership.principal().unwrap().id()).collect::<Vec<_>>(), [person]);
-        let principals: Vec<PrincipalView> = as_person.fetch("true").await.unwrap();
+        let memberships = as_person.fetch::<Membership>("true").await.unwrap();
+        assert_eq!(memberships.iter().map(|membership| membership.principal().unwrap().id().unwrap()).collect::<Vec<_>>(), [person]);
+        let principals = as_person.fetch::<Principal>("true").await.unwrap();
         assert_eq!(principals.iter().map(|principal| principal.id()).collect::<Vec<_>>(), [person]);
-        assert_eq!(as_person.fetch::<ScopeView>("true").await.unwrap().len(), 2, "every scope is readable, as the README says");
-        assert!(as_person.fetch::<ApiKeyView>("true").await.unwrap().is_empty());
+        assert_eq!(as_person.fetch::<(Scope, Title)>("true").await.unwrap().len(), 2);
+        assert_eq!(as_person.fetch::<Title>("true").await.unwrap().len(), 2, "a title alone grants no access");
+        assert!(as_person.fetch::<ApiKey>("true").await.unwrap().is_empty());
     }
 
     #[test]

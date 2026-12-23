@@ -45,16 +45,13 @@ pub(crate) async fn ask<A: DeserializeOwned>(connection: &Connection, request: &
 
 /// A signed request or a separate event transfer on the version-two connection. Documents
 /// follow the bounded envelope as raw bytes through EOF, after the station can check authority.
-pub(crate) async fn ask_v2<A: koinon_pylon_protocol::InEnvelope>(
+pub(crate) async fn ask_v3<A: koinon_pylon_protocol::InEnvelope>(
     connection: &Connection,
     request: &koinon_pylon_protocol::RequestFromRegistry,
     document: Option<&[u8]>,
 ) -> Result<Reply<A>, AskError> {
-    use koinon_pylon_protocol::{
-        read_frame_bytes, request_id, response_id, write_frame_bytes, InEnvelope, MAX_DOCUMENT_LEN, MAX_ENVELOPE_TO_STATION_LEN,
-    };
-    let bytes = request.envelope().map_err(|error| AskError::AnswerLost(error.to_string()))?;
-    let correlation = request_id(&bytes).map_err(|error| AskError::AnswerLost(error.to_string()))?;
+    use koinon_pylon_protocol::{read_frame_bytes, write_frame_bytes, InEnvelope, Received, MAX_DOCUMENT_LEN, MAX_ENVELOPE_TO_STATION_LEN};
+    let (correlation, bytes) = request.request_frame().map_err(|error| AskError::AnswerLost(error.to_string()))?;
     if bytes.len() > MAX_ENVELOPE_TO_STATION_LEN {
         return Err(AskError::TooLong(FrameError::TooLarge { len: bytes.len(), limit: MAX_ENVELOPE_TO_STATION_LEN }));
     }
@@ -71,10 +68,11 @@ pub(crate) async fn ask_v2<A: koinon_pylon_protocol::InEnvelope>(
         }
         send.finish().map_err(|error| AskError::AnswerLost(error.to_string()))?;
         let answer = read_frame_bytes(&mut recv, MAX_REPLY_LEN).await.map_err(|error| AskError::AnswerLost(error.to_string()))?;
-        if response_id(&answer).map_err(|error| AskError::AnswerLost(error.to_string()))? != correlation {
+        let received = Received::read(&answer).map_err(|error| AskError::AnswerLost(error.to_string()))?;
+        if received.response_id().map_err(|error| AskError::AnswerLost(error.to_string()))? != correlation {
             return Err(AskError::AnswerLost("response correlation differs".into()));
         }
-        Reply::<A>::read(&answer).map_err(|error| AskError::AnswerLost(error.to_string()))
+        Reply::<A>::from_envelope(received).map_err(|error| AskError::AnswerLost(error.to_string()))
     };
     tokio::time::timeout(STATION_WAIT, exchange).await.map_err(|_| AskError::NoAnswerInTime)?
 }

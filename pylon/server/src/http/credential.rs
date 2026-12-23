@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-/// What a credential acts for once the registry serves koinon/pylon/2: the one application whose
+/// What a credential acts for once the registry serves koinon/pylon/3: the one application whose
 /// key the registry signs the credential's jobs with, and the placements it acts through. The
 /// registry carries it through every request: it finds the grant of a device's station for that
 /// application, by the station's key and the application together, before it checks the grant's
@@ -50,17 +50,12 @@ impl Credential {
         }
     }
 
-    /// What the credential acts for under koinon/pylon/2: a key, for the application its
-    /// `ForApplication` names, which the registry writes as it issues the key; a person, for the
-    /// application this registry hosts, through their
-    /// memberships. On a registry that hosts one application every credential acts for that one,
-    /// and the registry binds each key, grant and job written with no application to it before it
-    /// hosts a second ([`crate::registry::hosting::bind_to_first_application`]), so that no
-    /// credential's application is ever in doubt.
+    /// A key acts for the application recorded when it was issued. A person acts
+    /// through their memberships in the application hosted by this registry.
     pub async fn acting(&self, context: &Context, application: EntityId) -> Result<Acting, StoreError> {
         if let Credential::Key(key) = self {
-            let associated = context.get::<koinon_commons::authority::ForApplicationView>(key.id).await?;
-            if associated.application()?.id() != application {
+            let associated = context.get::<koinon_commons::authority::ForApplication>(key.id).await?;
+            if associated.application()?.id()? != application {
                 return Err(StoreError::Invariant("credential belongs to another application".into()));
             }
         }

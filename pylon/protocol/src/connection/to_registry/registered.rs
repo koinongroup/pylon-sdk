@@ -1,4 +1,4 @@
-use crate::connection::envelope::{answer, read_answer};
+use crate::connection::envelope::encode;
 use crate::{EnvelopeRefused, InEnvelope};
 use ankurah::{property::Ref, EntityId};
 use ankurah_commons::property::{Timestamp, Ulid};
@@ -16,19 +16,20 @@ impl Registered {
             Registration { grant: Ref::new(self.grant), registered: Timestamp::from_unix_millis(self.registered_ms) },
         )
     }
-    pub(crate) fn from_components((application, registration): (ForApplication, Registration)) -> Self {
-        Self {
-            application: application.application.id(),
-            grant: registration.grant.id(),
+    pub(crate) fn from_components((application, registration): (ForApplication, Registration)) -> Result<Self, EnvelopeRefused> {
+        Ok(Self {
+            application: application.application.id()?,
+            grant: registration.grant.id()?,
             registered_ms: registration.registered.unix_millis(),
-        }
+        })
     }
 }
 impl InEnvelope for Registered {
     fn envelope_with_id(&self, id: Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
-        answer(id, self.components())
+        let (application, registration) = self.components();
+        encode((ankurah_commons::requests::Response { request_id: id }, application, registration))
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        Ok(Self::from_components(read_answer(received)?))
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        Self::from_components(received.answer()?)
     }
 }

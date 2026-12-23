@@ -18,15 +18,14 @@ use std::collections::{BTreeSet, HashMap};
 use ankurah::{
     property::Ref,
     proto::{Attested, Event, Membership},
-    Context, EntityId, Model, ModelId, Property, PropertyId, View,
+    BaseComponent, ComponentId, Context, EntityId, Property, PropertyId,
 };
 use ankurah_commons::{
     identity::{KeyOwnership, KeyOwnershipView, Principal, PrincipalKind},
     property::Identity,
     records::Closed,
 };
-use koinon_commons::devices::{Device, DeviceView, Media, Printer, Scale, Station, StationView};
-use koinon_pylon_model::migration::{LegacyClosed, LegacyMedia};
+use koinon_commons::devices::{Device, Media, Printer, Scale, Station};
 
 use crate::records::{component, get, StoreError};
 use koinon_pylon_protocol::event_validation::written;
@@ -74,12 +73,12 @@ enum Record {
 
 /// The minted ids by which an event names what the station's own records carry.
 pub(crate) struct OwnRecords {
-    station_model: ModelId,
-    device_model: ModelId,
+    station_model: ComponentId,
+    device_model: ComponentId,
     /// The components each kind of record may carry, and the properties they declare.
-    station_components: BTreeSet<ModelId>,
+    station_components: BTreeSet<ComponentId>,
     station_properties: BTreeSet<PropertyId>,
-    device_components: BTreeSet<ModelId>,
+    device_components: BTreeSet<ComponentId>,
     device_properties: BTreeSet<PropertyId>,
     /// `Station.public_key` and `Device.station`, which must stay the station's.
     public_key: PropertyId,
@@ -98,24 +97,23 @@ impl OwnRecords {
     /// The ids the models of the station's records declare.
     pub fn new() -> Result<Self, UndeclaredIds> {
         let model =
-            |descriptor: &'static ankurah::core::schema::ModelStructDescriptor| -> Result<(ModelId, BTreeSet<PropertyId>), UndeclaredIds> {
-                let id = |text: Option<&str>| text.and_then(|text| EntityId::from_base64(text).ok()).ok_or(UndeclaredIds(descriptor.label));
+            |descriptor: &'static ankurah::types::ComponentStructDescriptor| -> Result<(ComponentId, BTreeSet<PropertyId>), UndeclaredIds> {
+                let id = |id: Option<EntityId>| id.ok_or(UndeclaredIds(descriptor.label));
                 let properties = descriptor
                     .properties
                     .iter()
                     .map(|property| id(property.explicit_id).map(PropertyId::EntityId))
                     .collect::<Result<_, _>>()?;
-                Ok((ModelId::EntityId(id(descriptor.explicit_id)?), properties))
+                Ok((ComponentId::EntityId(id(descriptor.explicit_id)?), properties))
             };
-        let field = |descriptor: &'static ankurah::core::schema::ModelStructDescriptor, name: &str| {
+        let field = |descriptor: &'static ankurah::types::ComponentStructDescriptor, name: &str| {
             descriptor
                 .field_by_name(name)
                 .and_then(|property| property.explicit_id)
-                .and_then(|text| EntityId::from_base64(text).ok())
                 .map(PropertyId::EntityId)
                 .ok_or(UndeclaredIds(descriptor.label))
         };
-        let union = |models: &[(ModelId, BTreeSet<PropertyId>)]| -> (BTreeSet<ModelId>, BTreeSet<PropertyId>) {
+        let union = |models: &[(ComponentId, BTreeSet<PropertyId>)]| -> (BTreeSet<ComponentId>, BTreeSet<PropertyId>) {
             (
                 models.iter().map(|(model, _)| *model).collect(),
                 models.iter().flat_map(|(_, properties)| properties.iter().copied()).collect(),
@@ -123,16 +121,9 @@ impl OwnRecords {
         };
         let (station, device, closed) = (model(Station::descriptor())?, model(Device::descriptor())?, model(Closed::descriptor())?);
         let (printer, scale, media) = (model(Printer::descriptor())?, model(Scale::descriptor())?, model(Media::descriptor())?);
-        let legacy_closed = model(LegacyClosed::descriptor())?;
-        let (station_components, station_properties) = union(&[
-            station.clone(),
-            closed.clone(),
-            legacy_closed.clone(),
-            model(Principal::descriptor())?,
-            model(KeyOwnership::descriptor())?,
-        ]);
-        let (device_components, device_properties) =
-            union(&[device.clone(), printer, scale, media, closed, legacy_closed, model(LegacyMedia::descriptor())?]);
+        let (station_components, station_properties) =
+            union(&[station.clone(), closed.clone(), model(Principal::descriptor())?, model(KeyOwnership::descriptor())?]);
+        let (device_components, device_properties) = union(&[device.clone(), printer, scale, media, closed]);
         Ok(OwnRecords {
             station_model: station.0,
             device_model: device.0,
@@ -188,10 +179,10 @@ impl OwnRecords {
     /// their own station under another station's id before that station's record arrives; once
     /// it has, under the other station's key, nothing their station pushes is its own.
     async fn station_held(&self, context: &Context, station: EntityId, key: &str) -> Result<bool, PushRefused> {
-        match get::<StationView>(context, station).await.map_err(StoreError::from)? {
+        match get::<Station>(context, station).await.map_err(StoreError::from)? {
             Some(held) if held.public_key().map_err(StoreError::from)?.text() != key => Err(NotOwn::OtherKey.into()),
             Some(held) => {
-                if let Some(owner) = component::<KeyOwnershipView>(held.entity()).map_err(StoreError::from)? {
+                if let Some(owner) = component::<KeyOwnershipView>(held.cast()).map_err(StoreError::from)? {
                     let expected = koinon_commons::public_key::PublicKey::from_text(key).map_err(|_| NotOwn::OtherKey)?;
                     if owner.key().map_err(StoreError::from)? != Identity::Ed25519(*expected.as_bytes()) {
                         return Err(NotOwn::OtherKey.into());
@@ -207,8 +198,8 @@ impl OwnRecords {
     /// station whose record is `station`.
     async fn check_held_device(&self, context: &Context, entity: EntityId, station: EntityId) -> Result<(), PushRefused> {
         let other = || NotOwn::OtherRecord(entity.to_base64());
-        let held = get::<DeviceView>(context, entity).await.map_err(StoreError::from)?.ok_or_else(other)?;
-        if held.station().map_err(StoreError::from)?.id() != station {
+        let held = get::<Device>(context, entity).await.map_err(StoreError::from)?.ok_or_else(other)?;
+        if held.station().map_err(StoreError::from)?.id().map_err(StoreError::from)? != station {
             return Err(other().into());
         }
         Ok(())
@@ -252,7 +243,7 @@ impl OwnRecords {
             }
             if record == Record::Device
                 && *property == self.device_station
-                && Ref::<Station>::from_value(value.clone()).map(|named| named.id()).ok() != Some(station)
+                && Ref::<Station>::from_value(value.clone()).ok().and_then(|named| named.id().ok()) != Some(station)
             {
                 return Err(NotOwn::OtherStation(entity));
             }
@@ -272,7 +263,5 @@ impl OwnRecords {
     }
 }
 
-#[cfg(test)]
-pub(super) mod pylon_0_1_0;
 #[cfg(test)]
 mod tests;

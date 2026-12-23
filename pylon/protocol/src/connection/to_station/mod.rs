@@ -25,9 +25,7 @@ pub enum RequestToStation {
     /// The station records the job in its journal before it hands it to the printer. A
     /// repeat of a job it already sent prints nothing a second time: the station answers it
     /// with the job's report. A repeat of a job whose latest attempt failed is tried once
-    /// more, unless Pylon 0.1.0 recorded that failure of an attempt that may have printed:
-    /// that repeat is answered with the failure as it stands, and prints nothing, and a caller
-    /// that wants the document printed sends it under a new job id. A request under the job's
+    /// more if the station knows the document never reached CUPS. A request under the job's
     /// id that asks for something else, another device, document format, number of copies or
     /// document, is refused as a bad request.
     Print {

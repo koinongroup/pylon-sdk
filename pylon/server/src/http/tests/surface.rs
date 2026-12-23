@@ -33,7 +33,7 @@ async fn the_well_known_document_names_the_server_its_key_its_addresses_and_how_
         document,
         json!({
             "name": SERVER_NAME,
-            "station_event_version":2,
+            "station_event_version":3,
             "endpoint_id": public_key_text(&server.endpoint.id()),
             "addresses": ["203.0.113.5:443"],
             "relay_url": null,

@@ -1,10 +1,10 @@
 use super::Registered;
-use crate::connection::envelope::{answer, malformed, read_answer};
+use crate::connection::envelope::{malformed, write_stream};
 use crate::{EnvelopeRefused, InEnvelope};
 use ankurah_commons::{
-    envelope::{EntityRows, Limits},
     identity::{Principal, PrincipalKind},
     property::Ulid,
+    requests::Response,
 };
 use koinon_commons::{
     authority::ForApplication,
@@ -18,27 +18,29 @@ pub struct RegistryHello {
 }
 impl InEnvelope for RegistryHello {
     fn envelope_with_id(&self, id: Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
-        let mut rows = EntityRows::builder();
-        for registered in &self.registered {
-            rows.push(None, registered.components()).map_err(malformed)?;
-        }
-        answer(
-            id,
-            (
-                Principal { kind: PrincipalKind::Application, handle: String::new(), display_name: self.registry_name.clone() },
-                KeptRegistrations { registrations: rows.build() },
-            ),
-        )
+        write_stream(async |writer| {
+            writer
+                .insert_entry_point((
+                    Response { request_id: id },
+                    Principal { kind: PrincipalKind::Application, handle: String::new(), display_name: self.registry_name.clone() },
+                    KeptRegistrations {},
+                ))
+                .await?;
+            for registration in &self.registered {
+                writer.insert(registration.components()).await?;
+            }
+            Ok(())
+        })
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        let (principal, kept): (Principal, KeptRegistrations) = read_answer(received)?;
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        let (principal, _): (Principal, KeptRegistrations) = received.graph_answer()?;
         if principal.kind != PrincipalKind::Application {
             return Err(malformed("a registry must be an application"));
         }
-        let rows = kept.registrations.decode(&Limits::default()).map_err(malformed)?;
-        let registered = rows
+        let registered = received
+            .entities
             .iter()
-            .map(|row| row.get::<(ForApplication, Registration)>().map(Registered::from_components).map_err(EnvelopeRefused::from))
+            .map(|row| Registered::from_components(row.get::<(ForApplication, Registration)>()?))
             .collect::<Result<Vec<_>, _>>()?;
         let mut applications = std::collections::HashSet::new();
         if registered.iter().any(|r| !applications.insert(r.application)) {

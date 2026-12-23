@@ -24,8 +24,9 @@ impl DeviceList {
             return Err(NotADeviceList::Empty);
         }
         for (index, device) in devices.iter().enumerate() {
+            let id = device.id().map_err(|_| NotADeviceList::Anonymous)?;
             if devices[..index].contains(device) {
-                return Err(NotADeviceList::Twice(device.id()));
+                return Err(NotADeviceList::Twice(id));
             }
         }
         Ok(DeviceList(devices))
@@ -37,7 +38,7 @@ impl DeviceList {
 
     /// Whether the list names the device whose record is `device`.
     pub fn contains(&self, device: EntityId) -> bool {
-        self.0.iter().any(|listed| listed.id() == device)
+        self.0.iter().any(|listed| listed.id() == Ok(device))
     }
 }
 
@@ -46,6 +47,7 @@ impl DeviceList {
 pub enum NotADeviceList {
     /// It names no device.
     Empty,
+    Anonymous,
     /// This device is named twice.
     Twice(EntityId),
 }
@@ -53,6 +55,7 @@ pub enum NotADeviceList {
 impl fmt::Display for NotADeviceList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NotADeviceList::Anonymous => write!(f, "a device needs a durable entity ID"),
             NotADeviceList::Empty => write!(f, "no device is listed"),
             NotADeviceList::Twice(device) => write!(f, "the device {} is listed twice", device.to_base64()),
         }
@@ -79,7 +82,7 @@ impl Property for DeviceList {
     const VALUE_TYPE: &'static str = "json";
 
     fn into_value(&self) -> Result<Option<Value>, PropertyError> {
-        let ids: Vec<String> = self.0.iter().map(|device| device.id().to_base64()).collect();
+        let ids: Vec<String> = self.0.iter().map(|device| device.id().map(|id| id.to_base64())).collect::<Result<_, _>>()?;
         Value::json(&ids).map(Some).map_err(|error| PropertyError::SerializeError(Box::new(error)))
     }
 
@@ -117,17 +120,17 @@ mod tests {
         let value = list.into_value().unwrap();
         let ids: Vec<String> = value.clone().unwrap().parse_as_json().unwrap();
 
-        assert_eq!(ids, [device(2).id().to_base64(), device(1).id().to_base64()]);
+        assert_eq!(ids, [device(2).id().unwrap().to_base64(), device(1).id().unwrap().to_base64()]);
         assert_eq!(DeviceList::from_value(value).unwrap(), list);
-        assert!(list.contains(device(1).id()) && !list.contains(device(3).id()));
+        assert!(list.contains(device(1).id().unwrap()) && !list.contains(device(3).id().unwrap()));
     }
 
     #[test]
     fn a_list_of_no_device_or_of_one_twice_is_refused_however_it_comes() {
         assert_eq!(DeviceList::new(Vec::new()), Err(NotADeviceList::Empty));
-        assert_eq!(DeviceList::new(vec![device(1), device(1)]), Err(NotADeviceList::Twice(device(1).id())));
+        assert_eq!(DeviceList::new(vec![device(1), device(1)]), Err(NotADeviceList::Twice(device(1).id().unwrap())));
 
-        let twice = Value::json(&[device(1).id().to_base64(), device(1).id().to_base64()]).unwrap();
+        let twice = Value::json(&[device(1).id().unwrap().to_base64(), device(1).id().unwrap().to_base64()]).unwrap();
         let not_an_id = Value::json(&["printer"]).unwrap();
         for refused in [twice, not_an_id, Value::String("[]".to_owned())] {
             assert!(DeviceList::from_value(Some(refused.clone())).is_err(), "{refused:?}");

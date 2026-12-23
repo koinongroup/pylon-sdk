@@ -36,7 +36,7 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
-mod v2;
+mod v3;
 
 /// How many requests a station may have open on its connection at once. A station asks one
 /// request at a time and waits for its answer; four leave room for one that asks a few at once,
@@ -152,15 +152,12 @@ impl<SE: StorageEngine + Send + Sync + 'static> StationService<SE> {
         StationService { shared: Arc::new(shared) }
     }
 
-    /// Takes each connection a station dials to `endpoint` under the protocol's name, [`ALPN`],
-    /// and keeps it as [`ProtocolHandler::accept`] says, until the router it answers with is shut
-    /// down. The server's binary takes stations through this, and so does the tests' server, so
-    /// that a test dialling under the name a released station offers meets the server as that
-    /// station does.
+    /// Accept station connections over JSON or signed Streams on the same endpoint.
+    /// The test registry uses this router too.
     pub fn accept_on(self, endpoint: Endpoint) -> Router {
         Router::builder(endpoint)
             .accept(ALPN, StationService { shared: Arc::clone(&self.shared) })
-            .accept(koinon_pylon_protocol::ALPN_2, self)
+            .accept(koinon_pylon_protocol::REGISTRY_ALPN, self)
             .spawn()
     }
 
@@ -239,7 +236,7 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
         if station.signed_in().is_some() {
             return Ok(true);
         }
-        if station.connection.alpn() == koinon_pylon_protocol::ALPN_2 {
+        if station.connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN {
             Ok(registrations::open_for(&self.context, &station.key, self.registry.principal).await?.is_some())
         } else {
             Ok(registrations::open_for_key(&self.context, &station.key).await?.is_some())
@@ -250,8 +247,8 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
     /// request has arrived, or whose request does not arrive within [`Waits::request`], is
     /// dropped: there is no one to answer.
     async fn answer(&self, station: &StationConnection, mut send: SendStream, mut recv: RecvStream) {
-        if station.connection.alpn() == koinon_pylon_protocol::ALPN_2 {
-            return self.answer_v2(station, send, recv).await;
+        if station.connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN {
+            return self.answer_v3(station, send, recv).await;
         }
         let arriving = tokio::time::timeout(self.waits.request, read_frame(&mut recv, MAX_REQUEST_TO_SERVER_LEN));
         let request: RequestToServer = match arriving.await {

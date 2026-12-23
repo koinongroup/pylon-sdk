@@ -1,12 +1,11 @@
-//! Frames, which delimit one message on a stream: a 4-byte big-endian length, then that many bytes
-//! of the message, JSON under version 1 and an envelope of the Koinon Commons' components under
-//! version 2 and on the direct path. Each kind of message has its own limit, which its writer and
-//! its reader both apply, so that a message too long for its reader is refused before it is sent.
+//! A frame holds a four-byte big-endian length followed by that many bytes.
+//! Station-wide registrations use JSON. Application and direct requests use
+//! signed Ankurah Streams. Both ends enforce the size limit for each message kind.
 
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The longest frame of a request a server sends a station under version 1, a
+/// The longest JSON frame a server sends to a station, a
 /// [`crate::RequestToStation`], in bytes: 64 MiB, because a print carries its document in its
 /// request. The document travels as base64 text, which takes four bytes for every three, and the
 /// request's other fields share the frame, so a document of a little under 48 MiB fits. A station
@@ -20,8 +19,8 @@ pub const MAX_REQUEST_TO_STATION_LEN: usize = 64 * 1024 * 1024;
 /// in anything larger from a sender it may not yet know.
 pub const MAX_ENVELOPE_TO_STATION_LEN: usize = 64 * 1024;
 
-/// The longest document a print carries after its request's envelope, under version 2 and on the
-/// direct path, in bytes: 48 MiB, about the longest a print under version 1 carries in its frame.
+/// The longest document a print carries after its request's envelope, under version 3 and on the
+/// direct path, in bytes: 48 MiB, about the largest document that fits in a JSON print frame.
 /// The document follows its request's frame on the same stream as bare bytes, exactly as many as
 /// the request declares, and a station refuses a request that declares more before it reads any of
 /// them.
@@ -35,9 +34,8 @@ pub const MAX_DOCUMENT_LEN: u64 = 48 * 1024 * 1024;
 pub const MAX_REQUEST_TO_SERVER_LEN: usize = 1024 * 1024;
 
 /// The longest frame of a [`crate::RequestToRegistry`], in bytes: 1 MiB, which bounds the memory
-/// a registry spends on each request a station sends, since it reads an envelope where it lies and
-/// builds no tree of its values beside it. A station whose events take more pushes them in several
-/// requests.
+/// a registry spends receiving a station's message. A station splits longer
+/// event histories across several requests.
 pub const MAX_REQUEST_TO_REGISTRY_LEN: usize = 1024 * 1024;
 
 /// The longest frame of a [`crate::Reply`], either way and under every version, in bytes: 1 MiB.
@@ -88,7 +86,7 @@ pub async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R, limit: usize
     Ok(body)
 }
 
-/// Writes `message` as one frame of JSON, as version 1 writes every message. A message whose JSON
+/// Writes `message` as one JSON frame. A message whose JSON
 /// is longer than `limit`, the limit of its kind of message, is refused before anything is
 /// written.
 pub async fn write_frame<W, T>(writer: &mut W, message: &T, limit: usize) -> Result<(), FrameError>
@@ -99,8 +97,7 @@ where
     write_frame_bytes(writer, &serde_json::to_vec(message)?, limit).await
 }
 
-/// Reads one frame of JSON and the message it holds, and nothing after it, as version 1 reads
-/// every message: [`read_frame_bytes`], then the JSON.
+/// Reads one frame with [`read_frame_bytes`] and decodes its JSON message.
 pub async fn read_frame<R, T>(reader: &mut R, limit: usize) -> Result<T, FrameError>
 where
     R: AsyncRead + Unpin,

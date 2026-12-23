@@ -1,13 +1,12 @@
 use super::{before, Error, Station};
 use ankurah::{
-    model::Mutable,
     policy::DEFAULT_CONTEXT,
     proto::{Attested, Event},
     storage::StorageEngine,
-    EntityId, Model, Node, PermissiveAgent,
+    EntityId, Node, PermissiveAgent,
 };
 use ankurah_commons::{
-    identity::{KeyOwnership, KeyOwnershipView, Principal, PrincipalKind, PrincipalView},
+    identity::{KeyOwnership, Principal, PrincipalKind},
     property::Identity,
 };
 use ankurah_storage_sled::SledStorageEngine;
@@ -104,15 +103,11 @@ pub(crate) async fn own_principal(
     key: &SecretKey,
     name: &str,
 ) -> Result<(EntityId, Vec<Attested<Event>>, Arc<SledStorageEngine>), Error> {
-    let storage = Arc::new(SledStorageEngine::with_path(path.join("records")).map_err(before)?);
+    let storage = Arc::new(SledStorageEngine::with_path(path.join("records-v2")).map_err(before)?);
     let node = Node::new_durable(storage.clone(), PermissiveAgent::new());
-    node.system.wait_loaded().await.map_err(before)?;
-    if !node.system.is_system_ready() {
-        node.system.create().await.map_err(before)?;
-    }
     node.wait_ready().await.map_err(before)?;
     let context = node.context_async(DEFAULT_CONTEXT).await.map_err(before)?;
-    let principals: Vec<(PrincipalView, KeyOwnershipView)> = context.fetch("true").await.map_err(before)?;
+    let principals = context.fetch::<(Principal, KeyOwnership)>("true").await.map_err(before)?;
     let identity = Identity::Ed25519(*key.public().as_bytes());
     let id = if let Some((principal, ownership)) = principals.first() {
         if principals.len() != 1 || ownership.key().map_err(before)? != identity {
@@ -120,18 +115,17 @@ pub(crate) async fn own_principal(
         }
         principal.id()
     } else {
-        let ownership_model = context.resolve_model_id::<KeyOwnership>().await.map_err(before)?;
         let transaction = context.begin();
-        let principal = transaction
-            .create(&Principal {
-                kind: PrincipalKind::Application,
-                handle: koinon_pylon_protocol::public_key_text(&key.public()),
-                display_name: name.into(),
-            })
+        let (principal, _) = transaction
+            .create(&(
+                Principal {
+                    kind: PrincipalKind::Application,
+                    handle: koinon_pylon_protocol::public_key_text(&key.public()),
+                    display_name: name.into(),
+                },
+                KeyOwnership { key: identity },
+            ))
             .await
-            .map_err(before)?;
-        KeyOwnership { key: identity }
-            .initialize_new_entity(principal.entity(), ownership_model, principal.entity().system_epoch())
             .map_err(before)?;
         let id = principal.id();
         transaction.commit().await.map_err(before)?;

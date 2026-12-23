@@ -6,10 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EnvelopeRefused, InEnvelope};
 
-/// The one frame that answers a request: the answer its variant names, or why the side
-/// that was asked did not give it. Under version 1 it is JSON, by these names. Under version 2 and
-/// on the direct path it is an envelope: the Commons' `Refusal`, which an asker looks for first, or
-/// else the components of the answer.
+/// A request gets one reply, either the answer or a refusal. The JSON transport
+/// uses the variant names below. A Stream reply carries the Commons' `Refusal`
+/// component or the components of the answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply<A> {
@@ -27,25 +26,31 @@ impl<A: InEnvelope> InEnvelope for Reply<A> {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
         use ankurah_commons::{
             property::RefList,
-            requests::{NotUnderstood, Refusal as R},
+            requests::{NotUnderstood, Refusal as R, Response},
         };
         match self {
             Self::Answer(answer) => answer.envelope_with_id(id),
-            Self::Refusal(refusal) => super::envelope::answer(id, R { code: refusal.code.to_string(), message: refusal.message.clone() }),
-            Self::NotUnderstood { components } => super::envelope::answer(
-                id,
-                (
-                    R { code: "not_understood".into(), message: "required components are not understood".into() },
-                    NotUnderstood { components: RefList(components.clone()) },
-                ),
-            ),
+            Self::Refusal(refusal) => super::envelope::encode((
+                Response { request_id: id },
+                R { code: refusal.code.to_string(), message: refusal.message.clone() },
+            )),
+            Self::NotUnderstood { components } => super::envelope::encode((
+                Response { request_id: id },
+                R { code: "not_understood".into(), message: "required components are not understood".into() },
+                NotUnderstood { components: RefList(components.clone()) },
+            )),
         }
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
         use ankurah_commons::requests::{NotUnderstood, Refusal as R};
-        let envelope = super::envelope::decode(received)?;
-        if envelope.has::<R>() {
-            let (refusal, unknown): (R, Option<NotUnderstood>) = super::envelope::read_answer(received)?;
+        let envelope = &received.entry;
+        if envelope.has::<R>()? {
+            let (refusal, unknown) = if envelope.has::<NotUnderstood>()? {
+                let (refusal, unknown): (R, NotUnderstood) = received.answer()?;
+                (refusal, Some(unknown))
+            } else {
+                (received.answer::<R>()?, None)
+            };
             if refusal.code == "not_understood" {
                 return Ok(Self::NotUnderstood {
                     components: unknown.ok_or_else(|| super::envelope::malformed("not_understood lacks component ids"))?.components.0,
@@ -57,7 +62,7 @@ impl<A: InEnvelope> InEnvelope for Reply<A> {
             let code = serde_json::from_value(serde_json::Value::String(refusal.code)).map_err(super::envelope::malformed)?;
             Ok(Self::Refusal(Refusal { code, message: refusal.message }))
         } else {
-            A::read(received).map(Self::Answer)
+            A::from_envelope(received).map(Self::Answer)
         }
     }
 }
@@ -71,7 +76,7 @@ impl<A> Reply<A> {
 }
 
 /// The answer to a request that asks for nothing back: the side asked has done what it was
-/// asked. Under version 2 and on the direct path it is the Commons' `Done`.
+/// asked. Under version 3 and on the direct path it carries the request ID in a Response component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acknowledged {}
 
@@ -79,8 +84,8 @@ impl InEnvelope for Acknowledged {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
         super::envelope::encode(ankurah_commons::requests::Response { request_id: id })
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        super::envelope::decode(received)?.get::<ankurah_commons::requests::Response>()?;
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        received.answer::<ankurah_commons::requests::Response>()?;
         Ok(Self {})
     }
 }

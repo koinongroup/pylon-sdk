@@ -1,23 +1,22 @@
-//! Authenticated imports for version two. Ownership comes from the existing record, or
+//! Authenticated imports from a registered station. Ownership comes from the existing record, or
 //! from a peer-bound genesis, before any event is imported. Authority-bearing grant fields
 //! cannot be changed in place and closure cannot be undone through this transport.
 
 use crate::records::{component, get, is_closed, now};
 use ankurah::{
     proto::{Attested, Event, Membership},
-    Context, EntityId, Model, ModelId, Property, PropertyId, Value, View,
+    Component, ComponentId, Context, EntityId, Property, PropertyId, Value, View,
 };
 use ankurah_commons::{
-    authority::{Grant, GrantView},
+    authority::Grant,
     identity::{KeyOwnership, KeyOwnershipView, Principal, PrincipalKind, PrincipalView},
     property::{Identity, Timestamp},
-    records::{Closed, ClosedView, Expiry, ExpiryView},
+    records::{Closed, Expiry, ExpiryView},
 };
 use koinon_commons::{
-    devices::{Device, DeviceView, Media, Printer, Scale, Station, StationView},
+    devices::{Device, Media, Printer, Scale, Station},
     public_key::PublicKey,
 };
-use koinon_pylon_model::migration::{LegacyClosed, LegacyMedia};
 use koinon_pylon_protocol::event_validation::{model_id, properties, property_id, written};
 use std::collections::{BTreeSet, HashMap};
 
@@ -40,11 +39,11 @@ enum Owned {
 
 #[derive(Default)]
 struct Schema {
-    models: BTreeSet<ModelId>,
+    models: BTreeSet<ComponentId>,
     properties: BTreeSet<PropertyId>,
 }
 impl Schema {
-    fn with<M: Model>(mut self) -> Result<Self> {
+    fn with<M: Component>(mut self) -> Result<Self> {
         self.models.insert(model_id::<M>().map_err(refused)?);
         self.properties.extend(properties::<M>().map_err(refused)?);
         Ok(self)
@@ -61,15 +60,15 @@ impl Schema {
         Ok(())
     }
 }
-fn adds<M: Model>(event: &Event) -> Result<bool> {
+fn adds<M: Component>(event: &Event) -> Result<bool> {
     let id = model_id::<M>().map_err(refused)?;
     Ok(event.operations().memberships().any(|membership| matches!(membership, Membership::Add(model) if *model == id)))
 }
-fn field<M: Model, P: Property>(writes: &Writes, name: &str) -> Result<P> {
+fn field<M: Component, P: Property>(writes: &Writes, name: &str) -> Result<P> {
     let id = property_id::<M>(name).map_err(refused)?;
     P::from_value(writes.iter().rev().find(|(property, _)| *property == id).and_then(|(_, value)| value.clone())).map_err(refused)
 }
-fn unchanged<M: Model, P: Property>(writes: &Writes, name: &str, expected: &P) -> Result<()> {
+fn unchanged<M: Component, P: Property>(writes: &Writes, name: &str, expected: &P) -> Result<()> {
     let id = property_id::<M>(name).map_err(refused)?;
     let expected = expected.into_value().map_err(refused)?;
     if writes.iter().any(|(property, value)| *property == id && *value != expected) {
@@ -88,20 +87,20 @@ fn grant(writes: &Writes) -> Result<Grant> {
     })
 }
 async fn owner(context: &Context, id: EntityId, key: Identity) -> Result<bool> {
-    let owner = get::<KeyOwnershipView>(context, id).await.map_err(refused)?;
+    let owner = get::<KeyOwnership>(context, id).await.map_err(refused)?;
     Ok(match owner {
-        Some(owner) => owner.key().map_err(refused)? == key && !is_closed(owner.entity()).map_err(refused)?,
+        Some(owner) => owner.key().map_err(refused)? == key && !is_closed(owner.cast()).map_err(refused)?,
         None => false,
     })
 }
 async fn held(context: &Context, id: EntityId, key: PublicKey) -> Result<Option<Owned>> {
     let identity = Identity::Ed25519(*key.as_bytes());
-    if let Some(station) = get::<StationView>(context, id).await.map_err(refused)? {
+    if let Some(station) = get::<Station>(context, id).await.map_err(refused)? {
         if station.public_key().map_err(refused)? != key {
             return Err(refused("another station owns this record"));
         }
-        let principal = component::<PrincipalView>(station.entity()).map_err(refused)?.is_some();
-        if let Some(ownership) = component::<KeyOwnershipView>(station.entity()).map_err(refused)? {
+        let principal = component::<PrincipalView>(station.cast()).map_err(refused)?.is_some();
+        if let Some(ownership) = component::<KeyOwnershipView>(station.cast()).map_err(refused)? {
             if ownership.key().map_err(refused)? != identity {
                 return Err(refused("station record has another existing owner"));
             }
@@ -111,31 +110,30 @@ async fn held(context: &Context, id: EntityId, key: PublicKey) -> Result<Option<
         }
         return Ok(Some(Owned::Station { principal }));
     }
-    if get::<PrincipalView>(context, id).await.map_err(refused)?.is_some() {
+    if get::<Principal>(context, id).await.map_err(refused)?.is_some() {
         if !owner(context, id, identity).await? {
             return Err(refused("another principal owns this record"));
         }
         return Ok(Some(Owned::Principal));
     }
-    if let Some(device) = get::<DeviceView>(context, id).await.map_err(refused)? {
-        let station = device.station().map_err(refused)?.id();
-        let parent = get::<StationView>(context, station).await.map_err(refused)?.ok_or_else(|| refused("device station missing"))?;
+    if let Some(device) = get::<Device>(context, id).await.map_err(refused)? {
+        let station = device.station().map_err(refused)?.id().map_err(refused)?;
+        let parent = get::<Station>(context, station).await.map_err(refused)?.ok_or_else(|| refused("device station missing"))?;
         if parent.public_key().map_err(refused)? != key {
             return Err(refused("another station owns this device"));
         }
         return Ok(Some(Owned::Device { station }));
     }
-    if let Some(grant) = get::<GrantView>(context, id).await.map_err(refused)? {
+    if let Some(grant) = get::<Grant>(context, id).await.map_err(refused)? {
         let data = grant.to_model().map_err(refused)?;
-        if !owner(context, data.grantor.id(), identity).await? {
+        if !owner(context, data.grantor.id().map_err(refused)?, identity).await? {
             return Err(refused("another principal issued this grant"));
         }
-        let ownership: KeyOwnershipView = grant.entity().cast().map_err(refused)?;
+        let ownership: KeyOwnershipView = grant.cast().map_err(refused)?;
         if ownership.key().map_err(refused)? != identity {
             return Err(refused("grant owner differs from grantor"));
         }
-        let expiry =
-            component::<ExpiryView>(grant.entity()).map_err(refused)?.map(|expiry| expiry.expires()).transpose().map_err(refused)?;
+        let expiry = component::<ExpiryView>(grant.cast()).map_err(refused)?.map(|expiry| expiry.expires()).transpose().map_err(refused)?;
         return Ok(Some(Owned::Grant { grant: data, expiry }));
     }
     Ok(None)
@@ -145,16 +143,8 @@ async fn held(context: &Context, id: EntityId, key: PublicKey) -> Result<Option<
 /// grantor's self-principal events. Existing grant authority is read from the local store.
 pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: PublicKey, registry: EntityId) -> Result<()> {
     let principal_schema = Schema::default().with::<Principal>()?.with::<KeyOwnership>()?.with::<Closed>()?;
-    let station_schema =
-        Schema::default().with::<Station>()?.with::<Principal>()?.with::<KeyOwnership>()?.with::<Closed>()?.with::<LegacyClosed>()?;
-    let device_schema = Schema::default()
-        .with::<Device>()?
-        .with::<Printer>()?
-        .with::<Scale>()?
-        .with::<Media>()?
-        .with::<Closed>()?
-        .with::<LegacyMedia>()?
-        .with::<LegacyClosed>()?;
+    let station_schema = Schema::default().with::<Station>()?.with::<Principal>()?.with::<KeyOwnership>()?.with::<Closed>()?;
+    let device_schema = Schema::default().with::<Device>()?.with::<Printer>()?.with::<Scale>()?.with::<Media>()?.with::<Closed>()?;
     let grant_schema = Schema::default().with::<Grant>()?.with::<KeyOwnership>()?.with::<Expiry>()?.with::<Closed>()?;
     let identity = Identity::Ed25519(*key.as_bytes());
     let mut closed_in_batch = BTreeSet::new();
@@ -185,7 +175,7 @@ pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: Pu
                 Owned::Principal
             }
             None if adds::<Device>(event)? => {
-                Owned::Device { station: field::<Device, ankurah::property::Ref<Station>>(&writes, "station")?.id() }
+                Owned::Device { station: field::<Device, ankurah::property::Ref<Station>>(&writes, "station")?.id().map_err(refused)? }
             }
             None if adds::<Grant>(event)? => {
                 if !adds::<KeyOwnership>(event)? || field::<KeyOwnership, Identity>(&writes, "key")? != identity {
@@ -196,8 +186,7 @@ pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: Pu
             None => return Err(refused("genesis names no permitted peer-owned record")),
         };
         let closed = property_id::<Closed>("closed").map_err(refused)?;
-        let legacy_closed = property_id::<LegacyClosed>("closed").map_err(refused)?;
-        let stored_closed = get::<ClosedView>(context, id)
+        let stored_closed = get::<Closed>(context, id)
             .await
             .map_err(refused)?
             .map(|closed| closed.closed())
@@ -205,11 +194,10 @@ pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: Pu
             .map_err(refused)?
             .flatten()
             .is_some();
-        // Device availability can close and reopen. Authority closure cannot. Historical
-        // pre-principal station/device availability is imported as history, then migrated.
+        // Device availability can close and reopen. Authority closure cannot.
         let authority = matches!(&owned, Owned::Grant { .. } | Owned::Principal | Owned::Station { principal: true });
-        for (property, value) in writes.iter().filter(|(property, _)| *property == closed || *property == legacy_closed) {
-            if authority && *property == closed {
+        if authority {
+            for (_, value) in writes.iter().filter(|(property, _)| *property == closed) {
                 if value.is_none() && (matches!(&owned, Owned::Grant { .. }) || stored_closed || closed_in_batch.contains(&id)) {
                     return Err(refused("closure cannot be removed"));
                 }
@@ -269,10 +257,10 @@ pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: Pu
                 unchanged::<Grant, _>(&writes, "may_delegate", &grant.may_delegate)?;
                 unchanged::<Grant, _>(&writes, "permissions", &grant.permissions)?;
                 unchanged::<Grant, _>(&writes, "targets", &grant.targets)?;
-                if grant.grantee.id() != registry || grant.parent.is_some() {
+                if grant.grantee.id().map_err(refused)? != registry || grant.parent.is_some() {
                     return Err(refused("station root grant must name this registry"));
                 }
-                let grantor = grant.grantor.id();
+                let grantor = grant.grantor.id().map_err(refused)?;
                 if closed_in_batch.contains(&grantor) {
                     return Err(refused("grantor was closed earlier in this batch"));
                 }
@@ -381,7 +369,7 @@ mod tests {
         transaction.commit().await.unwrap();
         let events = fixture.events(fixture.grant).await;
         assert!(check(&context, &events[1..], fixture.key, fixture.registry).await.is_err());
-        let held = context.get::<GrantView>(fixture.grant).await.unwrap();
+        let held = context.get::<Grant>(fixture.grant).await.unwrap();
         assert_eq!(held.targets().unwrap(), RefList(vec![fixture.station]));
     }
 
@@ -413,44 +401,46 @@ mod tests {
         transaction.commit().await.unwrap();
         let events = fixture.events(fixture.grant).await;
         assert!(check(&context, &events[2..], fixture.key, fixture.registry).await.is_err());
-        assert!(is_closed(context.get::<GrantView>(fixture.grant).await.unwrap().entity()).unwrap());
+        assert!(is_closed(context.get::<Grant>(fixture.grant).await.unwrap().cast()).unwrap());
     }
     #[tokio::test]
-    async fn upgraded_station_history_keeps_legacy_media_and_device_reopening() {
-        use crate::pylon_0_1_0_run::{PACK_BENCH_3, PACK_BENCH_3_KEY, PRINTER, SCALE};
-        let (source, source_context) = crate::node::tests::opened().await;
-        let koinon_pylon_protocol::RequestToServer::PushEvents { events } =
-            serde_json::from_str(include_str!("pushed/pylon-0.1.0/push.json")).unwrap()
-        else {
-            panic!("fixture must be events")
-        };
-        source.import_events(&events).await.unwrap();
-        let id = |text| EntityId::from_base64(text).unwrap();
-        let key = PublicKey::from_text(PACK_BENCH_3_KEY).unwrap();
-        let transaction = source_context.begin();
-        let station = transaction.get::<Station>(&id(PACK_BENCH_3)).await.unwrap();
-        stage(
-            &source_context,
-            station.entity(),
-            &Principal { kind: PrincipalKind::Application, handle: "bench".into(), display_name: "Bench".into() },
-        )
-        .await
-        .unwrap();
-        stage(&source_context, station.entity(), &KeyOwnership { key: Identity::Ed25519(*key.as_bytes()) }).await.unwrap();
+    async fn import_preserves_stock_dimensions_and_device_reopening() {
+        use ankurah_commons::property::measure::Distance;
+        let fixture = Fixture::new().await;
+        let transaction = fixture.context.begin();
+        let (device, _, _, _) = transaction
+            .create(&(
+                Device { station: fixture.station.into(), system_name: "queue".into(), name: "Printer".into() },
+                Printer {
+                    driver: "Zebra".into(),
+                    document_formats: koinon_commons::mime_type::MimeTypes::new(vec![koinon_commons::mime_type::MimeType::new(
+                        "application/pdf",
+                    )
+                    .unwrap()])
+                    .unwrap(),
+                },
+                Media {
+                    name: "4x6".into(),
+                    width: Distance::from_meters(0.1016).unwrap(),
+                    height: Some(Distance::from_meters(0.1524).unwrap()),
+                },
+                Closed { closed: Some(now()), by: None, outcome: None, reason: None },
+            ))
+            .await
+            .unwrap();
+        let printer_id = device.id();
         transaction.commit().await.unwrap();
-        koinon_pylon_model::migration::upgrade(&source_context).await.unwrap();
-        let mut events = Vec::new();
-        for record in [id(PACK_BENCH_3), id(PRINTER), id(SCALE)] {
-            let mut history = source.storage.dump_entity_events(record).await.unwrap();
-            history.sort_by_key(|event| event.payload.generation());
-            events.extend(history);
-        }
+        let transaction = fixture.context.begin();
+        transaction.get::<Closed>(&printer_id).await.unwrap().closed().unwrap().set(&None).unwrap();
+        transaction.commit().await.unwrap();
+        let mut events = fixture.events(fixture.station).await;
+        events.extend(fixture.events(printer_id).await);
         let (server, context) = crate::node::tests::opened().await;
-        check(&context, &events, key, EntityId::from_bytes([9; 32])).await.unwrap();
+        check(&context, &events, fixture.key, fixture.registry).await.unwrap();
         server.import_events(&events).await.unwrap();
-        let printer = context.get::<koinon_commons::devices::MediaView>(id(PRINTER)).await.unwrap();
+        let printer = context.get::<koinon_commons::devices::Media>(printer_id).await.unwrap();
         assert_eq!(printer.width().unwrap().meters(), 0.1016);
-        assert!(!is_closed(printer.entity()).unwrap());
+        assert!(!is_closed(printer.cast()).unwrap());
     }
     #[tokio::test]
     async fn grant_closure_removes_registration_without_reviving_legacy_approval() {

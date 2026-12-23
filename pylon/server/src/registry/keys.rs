@@ -7,7 +7,7 @@
 //! record; the digest is then compared in constant time, so that how long a check takes says
 //! nothing of how much of a secret was right.
 
-use ankurah::{model::Mutable, property::Ref, Context, EntityId, View};
+use ankurah::{property::Ref, Context, EntityId, View};
 use ankurah_commons::records::{Closed, Created};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use koinon_pylon_model::{
@@ -18,7 +18,7 @@ use koinon_pylon_protocol::Name;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::records::{close, component, get, is_closed, now, sha256_hex, stage, StoreError};
+use crate::records::{close, component, get, is_closed, now, sha256_hex, StoreError};
 
 /// What every key's secret begins with, so that the server can tell a key from a session token,
 /// and a person a secret for what it is.
@@ -50,11 +50,11 @@ pub(crate) async fn issue_for(
     getrandom::getrandom(&mut random).map_err(StoreError::Randomness)?;
     let random = URL_SAFE_NO_PAD.encode(random);
     let transaction = context.begin();
-    let key = transaction.create(&ApiKey { name: name.to_string(), secret_hash: sha256_hex(random.as_bytes()) }).await?;
-    stage(context, key.entity(), &placement).await?;
-    stage(context, key.entity(), &Created { created: now(), by: Ref::new(person) }).await?;
+    let key = ApiKey { name: name.to_string(), secret_hash: sha256_hex(random.as_bytes()) };
+    let created = Created { created: now(), by: Ref::new(person) };
+    let (key, _, _) = transaction.create(&(key, placement.clone(), created)).await?;
     if let Some(application) = application {
-        stage(context, key.entity(), &koinon_commons::authority::ForApplication { application: application.into() }).await?;
+        key.add_components(koinon_commons::authority::ForApplication { application: application.into() }).await?;
     }
     let id = key.id();
     transaction.commit().await?;
@@ -65,10 +65,10 @@ pub(crate) async fn issue_for(
 /// The keys of the scope `scope` that are not revoked, in the order of their names.
 pub(crate) async fn of_scope(context: &Context, scope: EntityId) -> Result<Vec<Key>, StoreError> {
     let graph = crate::reach::ScopeGraph::load(context).await?;
-    let found: Vec<(ApiKeyView, ScopeMemberView)> = context.fetch("true").await?;
+    let found = context.fetch::<(ApiKey, ScopeMember)>("true").await?;
     let mut keys = Vec::with_capacity(found.len());
     for (key, placement) in found {
-        if !is_closed(key.entity())? && graph.contains(scope, placement.scope()?.id()) {
+        if !is_closed(key.cast())? && graph.contains(scope, placement.scope()?.id()?) {
             keys.push(Key { id: key.id(), name: key.name()?, placement: placement.to_model()? });
         }
     }
@@ -78,7 +78,7 @@ pub(crate) async fn of_scope(context: &Context, scope: EntityId) -> Result<Vec<K
 
 /// The key `id`, and whether it is revoked, when the server holds it.
 pub(crate) async fn key(context: &Context, id: EntityId) -> Result<Option<(Key, bool)>, StoreError> {
-    match get::<ApiKeyView>(context, id).await? {
+    match get::<ApiKey>(context, id).await? {
         Some(record) => read(&record),
         None => Ok(None),
     }
@@ -86,9 +86,9 @@ pub(crate) async fn key(context: &Context, id: EntityId) -> Result<Option<(Key, 
 
 /// The key a record holds, and whether it is revoked; None for a record placed nowhere.
 fn read(record: &ApiKeyView) -> Result<Option<(Key, bool)>, StoreError> {
-    let Some(placement) = component::<ScopeMemberView>(record.entity())? else { return Ok(None) };
+    let Some(placement) = component::<ScopeMemberView>(record.cast())? else { return Ok(None) };
     let key = Key { id: record.id(), name: record.name()?, placement: placement.to_model()? };
-    Ok(Some((key, is_closed(record.entity())?)))
+    Ok(Some((key, is_closed(record.cast())?)))
 }
 
 /// Revokes the key `id`, by `person`'s word.
@@ -116,7 +116,7 @@ pub(crate) enum SecretCheckError {
 pub(crate) async fn presented(context: &Context, secret: &str) -> Result<Option<Key>, SecretCheckError> {
     let Some((id, random)) = secret.strip_prefix(SECRET_PREFIX).and_then(|rest| rest.split_once('.')) else { return Ok(None) };
     let Ok(id) = EntityId::from_base64(id) else { return Ok(None) };
-    let Some(record) = get::<ApiKeyView>(context, id).await.map_err(StoreError::from)? else { return Ok(None) };
+    let Some(record) = get::<ApiKey>(context, id).await.map_err(StoreError::from)? else { return Ok(None) };
     let Some((key, revoked)) = read(&record)? else { return Ok(None) };
     let presented = Sha256::digest(random.as_bytes());
     let kept =
@@ -158,7 +158,7 @@ mod tests {
         assert!(secret.starts_with(SECRET_PREFIX));
 
         let found = presented(&context, &secret).await.unwrap().expect("the secret presents its key");
-        assert_eq!((found.id, found.name.as_str(), found.placement.scope.id()), (key.id, "Warehouse system", acme.id));
+        assert_eq!((found.id, found.name.as_str(), found.placement.scope.id().unwrap()), (key.id, "Warehouse system", acme.id));
         revoke(&context, key.id, person(1)).await.unwrap();
 
         assert!(presented(&context, &secret).await.unwrap().is_none());

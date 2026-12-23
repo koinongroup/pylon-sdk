@@ -1,10 +1,10 @@
 use crate::connection::{
-    envelope::{answer, malformed, read_answer},
+    envelope::{malformed, write_stream},
     rows,
 };
 use crate::{authority::EndpointKey, rest::ListedDevice, EnvelopeRefused, InEnvelope};
 use ankurah::{property::Ref, EntityId};
-use ankurah_commons::property::Ulid;
+use ankurah_commons::{property::Ulid, requests::Response};
 use koinon_commons::{
     authority::ForApplication,
     devices::{DeviceListing, Station},
@@ -22,30 +22,40 @@ pub struct Paired {
 }
 impl InEnvelope for Paired {
     fn envelope_with_id(&self, id: Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
-        answer(
-            id,
-            (
-                StationAssignment { station: Ref::new(self.station) },
-                Station {
-                    public_key: PublicKey::from_bytes(*self.station_key.public_key().as_bytes()).map_err(malformed)?,
-                    name: self.station_name.clone(),
-                },
-                ForApplication { application: Ref::new(self.application) },
-                ForGrant { grant: Ref::new(self.grant) },
-                rows::devices(self.station, &self.devices)?,
-            ),
-        )
+        write_stream(async |writer| {
+            writer
+                .insert_entry_point((
+                    Response { request_id: id },
+                    StationAssignment { station: Ref::new(self.station) },
+                    ForApplication { application: Ref::new(self.application) },
+                    ForGrant { grant: Ref::new(self.grant) },
+                    DeviceListing {},
+                ))
+                .await?;
+            writer
+                .insert((
+                    self.station,
+                    Station {
+                        public_key: PublicKey::from_bytes(*self.station_key.public_key().as_bytes()).map_err(malformed)?,
+                        name: self.station_name.clone(),
+                    },
+                ))
+                .await?;
+            rows::write_devices(writer, self.station, &self.devices).await
+        })
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        let (assignment, station, application, grant, devices): (StationAssignment, Station, ForApplication, ForGrant, DeviceListing) =
-            read_answer(received)?;
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        let (assignment, application, grant, devices): (StationAssignment, ForApplication, ForGrant, DeviceListing) =
+            received.graph_answer()?;
+        devices.validate_claim(&received.entities).map_err(malformed)?;
+        let station = received.entry.graph().resolve(&assignment.station)?.get::<Station>()?;
         Ok(Self {
-            station: assignment.station.id(),
+            station: assignment.station.id()?,
             station_key: EndpointKey::new(iroh_base::PublicKey::from_bytes(station.public_key.as_bytes()).map_err(malformed)?),
             station_name: station.name,
-            application: application.application.id(),
-            grant: grant.grant.id(),
-            devices: rows::listed(assignment.station.id(), devices)?,
+            application: application.application.id()?,
+            grant: grant.grant.id()?,
+            devices: rows::listed(assignment.station.id()?, &received.entities)?,
         })
     }
 }

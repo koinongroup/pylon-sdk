@@ -118,7 +118,7 @@ impl SignIn {
         self.station_nonce(id_token, &nonce).await
     }
 
-    pub async fn station_v2(&self, id_token: &str, nonce_seed: &str, station: &PublicKey) -> Result<SignedIn, SignInError> {
+    pub async fn station_v3(&self, id_token: &str, nonce_seed: &str, station: &PublicKey) -> Result<SignedIn, SignInError> {
         let nonce = koinon_pylon_protocol::registry_sign_in_nonce(&self.server_key, station, nonce_seed);
         self.station_nonce(id_token, &nonce).await
     }
@@ -268,7 +268,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn a_v2_token_is_bound_to_both_registry_and_station_keys() {
+    async fn a_v3_token_is_bound_to_both_registry_and_station_keys() {
         let provider = TestProvider::start().await;
         let (_node, context) = crate::node::tests::opened().await;
         let sign_in = sign_in(&provider, context);
@@ -276,7 +276,7 @@ mod tests {
         let other = SecretKey::from_bytes(&[6; 32]).public();
         let nonce = koinon_pylon_protocol::registry_sign_in_nonce(&server_key(), &station, "seed");
         let token = provider.id_token(&provider.claims("app_stations", &nonce, "person-1"));
-        assert!(matches!(sign_in.station_v2(&token, "seed", &other).await, Err(SignInError::Refused(TokenRefused::OtherNonce))));
-        assert!(sign_in.station_v2(&token, "seed", &station).await.is_ok());
+        assert!(matches!(sign_in.station_v3(&token, "seed", &other).await, Err(SignInError::Refused(TokenRefused::OtherNonce))));
+        assert!(sign_in.station_v3(&token, "seed", &station).await.is_ok());
     }
 }

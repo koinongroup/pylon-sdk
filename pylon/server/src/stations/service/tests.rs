@@ -2,17 +2,15 @@
 //! to arrive, on a connection given a while to sign a person in or to show that its key holds a
 //! grant. Each test dials a server whose waits are short enough to see one end.
 
-use koinon_pylon_model::migration::LegacyNodeGrant;
 use std::time::Duration;
 
-use ankurah::{model::Mutable, property::Ref, EntityId};
+use ankurah::{property::Ref, EntityId};
 use iroh::{endpoint::ConnectionError, SecretKey};
-use koinon_pylon_model::registry::{ScopeMember, StationAssignment};
+use koinon_pylon_model::registry::{NodeGrant, ScopeMember, StationAssignment};
 use koinon_pylon_protocol::{public_key_text, read_frame, write_frame, HelloReply, Reply, RequestToServer, MAX_REPLY_LEN};
 
 use super::*;
 use crate::{
-    records::stage,
     registry::scopes::{
         make_scope,
         tests::{name, person},
@@ -52,9 +50,14 @@ async fn a_connection_whose_grant_the_store_cannot_read_is_closed_as_the_servers
     let acme = make_scope(&server.context, &name("Acme"), person(1)).await.unwrap();
     // A grant as the server writes one, but without the `Created` that names who registered it.
     let transaction = server.context.begin();
-    let grant = transaction.create(&LegacyNodeGrant { public_key: public_key_text(&secret_key.public()) }).await.unwrap();
-    stage(&server.context, grant.entity(), &StationAssignment { station: Ref::new(EntityId::from_bytes([3; 32])) }).await.unwrap();
-    stage(&server.context, grant.entity(), &ScopeMember { scope: Ref::new(acme.id) }).await.unwrap();
+    transaction
+        .create(&(
+            NodeGrant { public_key: public_key_text(&secret_key.public()) },
+            StationAssignment { station: Ref::new(EntityId::from_bytes([3; 32])) },
+            ScopeMember { scope: Ref::new(acme.id) },
+        ))
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
     let (_endpoint, connection) = server.dial(secret_key).await;
 

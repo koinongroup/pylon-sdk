@@ -29,8 +29,7 @@ impl AddressDocument {
 
     /// Reads what an address served, as the bytes came: a document with a [`Self::POINTER_MEMBER`]
     /// is a pointer, which takes no member it does not define, and any other is a registry's
-    /// document, which passes over the members it does not know, as Pylon 0.1.0's stations read
-    /// it. So a document that fails to read says why, and one that mixes the two is refused,
+    /// document, which passes over unknown members. So a document that fails to read says why, and one that mixes the two is refused,
     /// rather than read as one with the other's members dropped.
     ///
     /// A document that names any of its members twice is refused, as is one whose pointer, registry

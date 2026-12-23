@@ -1,25 +1,5 @@
-//! What Pylon 0.1.0's server was sent and answered over HTTP, as the release wrote it, each body
-//! read by today's protocol as a body of the route that the exchange's method and path name. The
-//! web app and the callers that spoke to 0.1.0 go on sending the same bodies to the same paths,
-//! and a 0.1.0 station reads the well-known document each time it dials, so today's server must
-//! still write that document as JSON equal to 0.1.0's: the same fields with the same values,
-//! though its fields may come in another order. That each method and path still reaches its route
-//! is the server's to show: its tests on 0.1.0 read this file too
-//! (`pylon/server/src/http/tests/pylon_0_1_0.rs`).
-//!
-//! `pylon-0.1.0/exchanges.jsonl` holds one exchange a line: the method, the path, the body sent if
-//! there was one, the status, and the answer's body if there was one, each body as it crossed. It
-//! was made once, from the tag `pylon-v0.1.0` (commit 6996308), by a test added to a scratch
-//! checkout of that commit beside its end-to-end harness (`pylon/server/tests/with_a_station`),
-//! which ran the server's own binary on an SQLite store with the harness's stand-in identity
-//! provider, print system and scale, and the station's library as a station. The test read the
-//! well-known document and the health check, signed a person in to the web app, made the scope
-//! Acme and its sub-scope East, issued two keys, listed them and revoked one; and once the station
-//! was registered in Acme, it listed the station with the other key, printed a label, was refused
-//! another document under the same job id, printed a label the print system refused, weighed, and
-//! printed with no credential and with the revoked key. A file made by later code could not show
-//! that later code still reads what 0.1.0 was sent, so this one is never made again.
-
+//! JSON requests and responses from a temporary registry with a simulated
+//! station. Authentication values are placeholders.
 use std::collections::BTreeSet;
 
 use serde::de::DeserializeOwned;
@@ -32,7 +12,7 @@ use super::{
 };
 use crate::{Acknowledged, JobReport, Weight};
 
-const EXCHANGES: &str = include_str!("pylon-0.1.0/exchanges.jsonl");
+const EXCHANGES: &str = include_str!("exchanges.jsonl");
 
 /// One exchange of the file.
 struct Exchange {
@@ -148,7 +128,7 @@ fn fills(route: &str, path: &str) -> bool {
 }
 
 #[test]
-fn every_body_0_1_0_was_sent_or_answered_reads_as_the_body_the_protocol_gives_its_method_and_path() {
+fn every_http_route_has_a_decodable_exchange() {
     let mut unexchanged: BTreeSet<usize> = (0..ROUTES.len()).collect();
     for exchange in EXCHANGES.lines().map(Exchange::of) {
         let found = ROUTES.iter().position(|route| route.method == exchange.method && fills(route.path, &exchange.path));
@@ -161,9 +141,11 @@ fn every_body_0_1_0_was_sent_or_answered_reads_as_the_body_the_protocol_gives_it
 }
 
 #[test]
-fn the_well_known_document_reads_today_and_is_written_back_as_equal_json() {
+fn the_discovery_document_round_trips() {
     let mut exchange = EXCHANGES.lines().map(Exchange::of).find(|exchange| exchange.path == WELL_KNOWN_PATH).unwrap();
     let document = exchange.line["answer"].take();
 
-    assert_eq!(serde_json::to_value(read::<WellKnown>(&document)).unwrap(), document, "today writes the document otherwise");
+    let registry = read::<WellKnown>(&document);
+    assert_eq!(registry.station_event_version, Some(crate::STATION_EVENT_VERSION));
+    assert_eq!(serde_json::to_value(registry).unwrap(), document);
 }

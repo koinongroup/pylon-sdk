@@ -1,4 +1,4 @@
-//! A station for tests: a durable node with a system of its own, seeded as a station seeds its
+//! A station for tests: a durable node with its own key, seeded as a station seeds its
 //! journal, on which a test makes the records a station would and reads back their events, in
 //! the form a station pushes them; and a station that dials a test server with such a node,
 //! asks it what a station asks, and answers its prints and weighs.
@@ -9,12 +9,11 @@ use std::sync::{
 };
 
 use ankurah::{
-    model::Mutable,
     policy::DEFAULT_CONTEXT,
     property::Ref,
     proto::{Attested, Event},
     storage::StorageEngine,
-    Context, EntityId, Model, Node, PermissiveAgent,
+    Component, Context, EntityId, Mutable, Node, PermissiveAgent,
 };
 use ankurah_commons::property::measure::Distance;
 use ankurah_storage_sqlite::SqliteStorageEngine;
@@ -44,7 +43,7 @@ pub(crate) struct StationNode {
 impl StationNode {
     pub async fn new() -> StationNode {
         let node = Node::new_durable(Arc::new(SqliteStorageEngine::open_in_memory().await.unwrap()), PermissiveAgent::new());
-        node.system.create().await.unwrap();
+
         let context = node.context_async(DEFAULT_CONTEXT).await.unwrap();
         StationNode { node, context }
     }
@@ -69,17 +68,14 @@ impl StationNode {
         let formats = MimeTypes::new(formats.iter().map(|format| MimeType::new(*format).unwrap()).collect()).unwrap();
         let millimeters = |side| Distance::from_meters(side / 1000.0).unwrap();
         let transaction = self.context.begin();
-        let created = transaction.create(&device(station, name)).await.unwrap();
-        stage(&self.context, created.entity(), &Printer { driver: "Zebra ZPL Label Printer".to_owned(), document_formats: formats })
+        let (created, _, _) = transaction
+            .create(&(
+                device(station, name),
+                Printer { driver: "Zebra ZPL Label Printer".to_owned(), document_formats: formats },
+                Media { name: "4x6".to_owned(), width: millimeters(101.6), height: Some(millimeters(152.4)) },
+            ))
             .await
             .unwrap();
-        stage(
-            &self.context,
-            created.entity(),
-            &Media { name: "4x6".to_owned(), width: millimeters(101.6), height: Some(millimeters(152.4)) },
-        )
-        .await
-        .unwrap();
         let id = created.id();
         transaction.commit().await.unwrap();
         id
@@ -91,7 +87,7 @@ impl StationNode {
     }
 
     /// Makes a device of `station` that also carries `component`.
-    pub async fn device_with<M: Model>(&self, station: EntityId, name: &str, component: &M) -> EntityId {
+    pub async fn device_with<M: Component>(&self, station: EntityId, name: &str, component: &M) -> EntityId {
         let transaction = self.context.begin();
         let created = transaction.create(&device(station, name)).await.unwrap();
         stage(&self.context, created.entity(), component).await.unwrap();

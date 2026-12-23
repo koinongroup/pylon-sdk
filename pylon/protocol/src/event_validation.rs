@@ -6,7 +6,7 @@
 use ankurah::{
     proto::{Attestation, Attested, BackendOperation, Event, PropertyId},
     value::Value,
-    EntityId, Model, ModelId,
+    Component, ComponentId, EntityId,
 };
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -102,30 +102,32 @@ pub fn lww_values(operation: &BackendOperation) -> Result<Vec<(PropertyId, Optio
     }
     Ok(values)
 }
-pub fn model_id<M: Model>() -> Result<ModelId, InvalidEvent> {
-    Ok(ModelId::EntityId(definition(M::descriptor().explicit_id)?))
+pub fn model_id<M: Component>() -> Result<ComponentId, InvalidEvent> {
+    Ok(ComponentId::EntityId(definition(M::descriptor().explicit_id)?))
 }
-pub fn property_id<M: Model>(field: &str) -> Result<PropertyId, InvalidEvent> {
+pub fn property_id<M: Component>(field: &str) -> Result<PropertyId, InvalidEvent> {
     Ok(PropertyId::EntityId(definition(M::descriptor().field_by_name(field).and_then(|p| p.explicit_id))?))
 }
-pub fn properties<M: Model>() -> Result<BTreeSet<PropertyId>, InvalidEvent> {
+pub fn properties<M: Component>() -> Result<BTreeSet<PropertyId>, InvalidEvent> {
     M::descriptor().properties.iter().map(|p| definition(p.explicit_id).map(PropertyId::EntityId)).collect()
 }
-fn definition(value: Option<&str>) -> Result<EntityId, InvalidEvent> {
-    value.and_then(|v| EntityId::from_base64(v).ok()).ok_or(InvalidEvent::Definition)
+fn definition(value: Option<EntityId>) -> Result<EntityId, InvalidEvent> {
+    value.ok_or(InvalidEvent::Definition)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ankurah::proto::AuthorId;
+
     #[test]
     fn principal_proof_binds_the_owner_exact_genesis_and_domain() {
         let key = iroh_base::SecretKey::from_bytes(&[7; 32]);
-        let event = Event::genesis_from_parts([1; 32], 42, Default::default());
+        let event = Event::genesis_from_parts([1; 32], 42, AuthorId::Unknown, Default::default());
         let proof = attest_principal_genesis(&event, &key).unwrap();
         let mut attested = Attested::opt(event.clone(), Some(proof));
         verify_principal_genesis(&attested, &key.public()).unwrap();
         assert!(verify_principal_genesis(&attested, &iroh_base::SecretKey::from_bytes(&[8; 32]).public()).is_err());
-        attested.payload = Event::genesis_from_parts([2; 32], 42, Default::default());
+        attested.payload = Event::genesis_from_parts([2; 32], 42, AuthorId::Unknown, Default::default());
         assert!(verify_principal_genesis(&attested, &key.public()).is_err());
         let raw_signature = key.sign(event.id().as_bytes()).to_bytes();
         attested = Attested::opt(event, Some(Attestation([PRINCIPAL_GENESIS_DOMAIN, raw_signature.as_slice()].concat())));

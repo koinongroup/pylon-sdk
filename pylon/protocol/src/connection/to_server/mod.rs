@@ -118,13 +118,13 @@ pub struct Pushed {
     pub count: u64,
 }
 
-/// The answer to a push under version 2, read from the bytes of its frame.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{read_frame, write_frame, Name, MAX_REQUEST_TO_SERVER_LEN};
     use ankurah::proto::{
-        Attestation, AttestationSet, AuthorId, BackendOperation, Clock, EntityId, Membership, ModelId, Operation, OperationSet, SystemModel,
+        Attestation, AttestationSet, AuthorId, BackendOperation, Clock, ComponentId, EntityId, Membership, Operation, OperationSet,
+        SystemComponent,
     };
     use serde_json::json;
 
@@ -132,19 +132,19 @@ mod tests {
     fn genesis() -> Event {
         let mut operations = OperationSet::default();
         operations.push(Operation::Backend { backend: "lww".into(), operations: vec![BackendOperation { diff: vec![1, 2, 3] }] });
-        operations.push(Operation::Membership(Membership::Add(ModelId::EntityId(EntityId::from_bytes([3; 32])))));
-        Event::genesis_from_parts([7; 32], 1_794_600_000_000, operations)
+        operations.push(Operation::Membership(Membership::Add(ComponentId::EntityId(EntityId::from_bytes([3; 32])))));
+        Event::genesis_from_parts([7; 32], 1_794_600_000_000, AuthorId::Unknown, operations)
     }
 
-    /// Events with every kind of part an event can hold: a genesis with a system root, and
+    /// Events with every kind of part an event can hold: a genesis by an unknown author, and
     /// an update by a named author, with a parent and an attestation.
     fn events() -> Vec<Attested<Event>> {
         let mut operations = OperationSet::default();
         operations.push(Operation::Backend { backend: "yrs".into(), operations: vec![BackendOperation { diff: (0..=255).collect() }] });
-        operations.push(Operation::Membership(Membership::Add(ModelId::EntityId(EntityId::from_bytes([3; 32])))));
-        let created = Event::genesis(Some(EntityId::from_bytes([1; 32])), AuthorId::Root, operations);
+        operations.push(Operation::Membership(Membership::Add(ComponentId::EntityId(EntityId::from_bytes([3; 32])))));
+        let created = Event::genesis(AuthorId::Unknown, operations);
         let mut later = OperationSet::default();
-        later.push(Operation::Membership(Membership::Add(ModelId::System(SystemModel::Model))));
+        later.push(Operation::Membership(Membership::Add(ComponentId::System(SystemComponent::Model))));
         let updated = Event::update(created.entity_id, Clock::singleton(&created), AuthorId::Id(EntityId::from_bytes([2; 32])), later);
         vec![Attested::from(created), Attested { payload: updated, attestations: AttestationSet(vec![Attestation(vec![9, 8, 7])]) }]
     }
@@ -227,7 +227,6 @@ mod tests {
                         "entity_id": entity,
                         "parent": [],
                         "body": { "Genesis": {
-                            "system": null,
                             "nonce": vec![7; 32],
                             "timestamp": 1_794_600_000_000u64,
                             "author": "Unknown",

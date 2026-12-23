@@ -10,7 +10,7 @@ use ankurah::{
     storage::StorageEngine,
     EntityId,
 };
-use koinon_commons::devices::StationView;
+use koinon_commons::devices::Station;
 use koinon_pylon_model::registry::ScopeMember;
 use koinon_pylon_protocol::{
     rest::ListedSubScope, Acknowledged, HelloReply, Pushed, Refusal, RefusalCode, RegistrationScope, ScopeChoice, SignInChecked,
@@ -40,8 +40,8 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
     /// Checks the ID token of a person's sign-in on the station, and holds the person on the
     /// connection, so that they can register it.
     pub(super) async fn sign_in(&self, station: &StationConnection, id_token: &str, nonce_seed: &str) -> Result<SignInChecked, Refusal> {
-        let checked = if station.connection.alpn() == koinon_pylon_protocol::ALPN_2 {
-            self.sign_in.station_v2(id_token, nonce_seed, &station.connection.remote_id()).await
+        let checked = if station.connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN {
+            self.sign_in.station_v3(id_token, nonce_seed, &station.connection.remote_id()).await
         } else {
             self.sign_in.station(id_token, nonce_seed).await
         };
@@ -104,7 +104,7 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
             }
             return Ok(Acknowledged {});
         }
-        if let Some(held) = get::<StationView>(&self.context, record).await.map_err(internal)? {
+        if let Some(held) = get::<Station>(&self.context, record).await.map_err(internal)? {
             if held.public_key().map_err(internal)?.text() != station.key {
                 return Err(refusal(RefusalCode::NotAuthorized, "This server holds that station's record under another station's key."));
             }
@@ -139,10 +139,10 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
         match scope {
             RegistrationScope::Listed { id, sub_scope } => {
                 let sub_scope = sub_scope.as_deref().map(|sub_scope| parse_id(sub_scope, "sub-scope")).transpose()?;
-                Ok(placed.scope.id() == sub_scope.unwrap_or(parse_id(id, "scope")?))
+                Ok(placed.scope.id().map_err(internal)? == sub_scope.unwrap_or(parse_id(id, "scope")?))
             }
             RegistrationScope::First { name } => {
-                let held = scopes::scope(&self.context, placed.scope.id()).await.map_err(internal)?;
+                let held = scopes::scope(&self.context, placed.scope.id().map_err(internal)?).await.map_err(internal)?;
                 Ok(held.is_some_and(|held| held.name == name.as_str()))
             }
         }
@@ -172,9 +172,8 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
         };
         let count = events.len();
         let _importing = self.importing.lock().await;
-        let received = events;
         let events = self.unseen_events(events).await.map_err(internal)?;
-        super::legacy_values::check(&events).map_err(|error| refusal(RefusalCode::BadRequest, error.to_string()))?;
+        super::media::check(&events).map_err(|error| refusal(RefusalCode::BadRequest, error.to_string()))?;
         self.own_records.check(&self.context, &events, registration.station, &station.key).await.map_err(|error| match error {
             PushRefused::NotOwn(not_own) => {
                 refusal(RefusalCode::NotAuthorized, format!("The push holds more than this station's own records: {not_own}."))
@@ -192,7 +191,6 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
             }
             other => internal(other),
         })?;
-        self.refresh_legacy(received).await.map_err(internal)?;
         Ok(Pushed { count: count as u64 })
     }
 
@@ -228,32 +226,5 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
         let known = self.node.storage.get_events(events.iter().map(|event| event.payload.id()).collect()).await?;
         let known: std::collections::HashSet<_> = known.into_iter().map(|event| event.payload.id()).collect();
         Ok(events.iter().filter(|event| !known.contains(&event.payload.id())).cloned().collect())
-    }
-
-    pub(super) async fn refresh_legacy(&self, events: &[Attested<Event>]) -> Result<(), anyhow::Error> {
-        use koinon_pylon_model::migration::{refresh_legacy_closed, refresh_legacy_media, LegacyClosed, LegacyMedia};
-        use koinon_pylon_protocol::event_validation::{properties, written};
-        let old_media = properties::<LegacyMedia>()?;
-        let old_closed = properties::<LegacyClosed>()?;
-        let media = properties::<koinon_commons::devices::Media>()?;
-        let closed = properties::<ankurah_commons::records::Closed>()?;
-        let mut touched = std::collections::BTreeMap::<EntityId, [bool; 4]>::new();
-        for event in events {
-            let flags = touched.entry(event.payload.entity_id).or_default();
-            for (property, _) in written(&event.payload)? {
-                for (flag, properties) in flags.iter_mut().zip([&old_media, &old_closed, &media, &closed]) {
-                    *flag |= properties.contains(&property);
-                }
-            }
-        }
-        for (id, [old_media, old_closed, media, closed]) in touched {
-            if old_media && !media {
-                refresh_legacy_media(&self.context, id).await?;
-            }
-            if old_closed && !closed {
-                refresh_legacy_closed(&self.context, id).await?;
-            }
-        }
-        Ok(())
     }
 }

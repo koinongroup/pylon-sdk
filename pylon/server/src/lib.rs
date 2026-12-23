@@ -10,8 +10,6 @@ mod config;
 mod dispatch;
 mod http;
 mod node;
-#[cfg(test)]
-mod pylon_0_1_0_run;
 mod reach;
 mod records;
 mod registry;
@@ -103,7 +101,7 @@ async fn run() -> Result<(), ServerError> {
     match &config.database {
         Database::Postgres(url) => serve(Postgres::open(url).await.map_err(ServerError::Store)?, config).await,
         Database::SqliteFile(path) => serve(SqliteStorageEngine::open(path).await.map_err(ServerError::Store)?, config).await,
-        Database::SqliteMemory => serve(SqliteStorageEngine::open_in_memory().await.map_err(ServerError::Store)?, config).await,
+        Database::SqliteTemporary => serve(SqliteStorageEngine::open_in_memory().await.map_err(ServerError::Store)?, config).await,
     }
 }
 

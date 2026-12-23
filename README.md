@@ -17,12 +17,18 @@ REST API, start with the
 - `koinon-pylon-sender`: a [direct sender library](pylon/sender/README.md) with persistent
   pairing, signed print jobs, device listing and scale reads. Includes a runnable example.
 
-Use these crates as Git dependencies and pin them to the same SDK commit.
+Use the same SDK revision for all four crates.
 
-The registry supports `koinon/pylon/2` and version-1 station registrations. Direct
-connections use `koinon/pylon/direct/1`.
+The registry negotiates `koinon/pylon/3` with stations. Direct senders use
+`koinon/pylon/direct/2`. Both carry signed Ankurah Streams. Use a station that
+supports station event version 3. Start with an empty registry database and
+pair the sender again.
+The sender keeps its records and station list across restarts.
 
 ## Build the SDK
+
+Cargo fetches Ankurah 0.10.2 from crates.io and both Commons libraries from
+the Git revisions pinned in `Cargo.toml`.
 
 Use the lockfile for a reproducible build. On Linux, install `pkg-config` and the OpenSSL
 development headers. The following commands select Rust 1.99.1:

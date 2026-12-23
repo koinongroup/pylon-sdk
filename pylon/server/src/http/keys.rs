@@ -33,7 +33,8 @@ pub(super) async fn list(
 ) -> Result<Json<KeyListing>, ApiFailure> {
     let reached = reached_scope(&api.context, credential.person()?, &scope).await?;
     let keys = keys::of_scope(&api.context, reached.scope.id).await.map_err(ApiFailure::internal)?;
-    let keys = keys.into_iter().filter(|key| reached.holds(&key.placement)).map(|key| listed(key, reached.scope.id)).collect();
+    let keys =
+        keys.into_iter().filter(|key| reached.holds(&key.placement)).map(|key| listed(key, reached.scope.id)).collect::<Result<_, _>>()?;
     Ok(Json(KeyListing { keys }))
 }
 
@@ -61,7 +62,7 @@ pub(super) async fn issue(
     }
     let (key, secret) =
         keys::issue_for(&api.context, &new.name, placement, person, Some(api.registry.principal)).await.map_err(ApiFailure::internal)?;
-    Ok(Json(IssuedKey { key: listed(key, reached.scope.id), secret }))
+    Ok(Json(IssuedKey { key: listed(key, reached.scope.id)?, secret }))
 }
 
 /// `DELETE` a key: revoked, by a person who reaches where it is placed. A key revoked already is
@@ -86,10 +87,7 @@ pub(super) async fn revoke(
     Ok(Json(Acknowledged {}))
 }
 
-fn listed(key: keys::Key, root: EntityId) -> ListedKey {
-    ListedKey {
-        id: key.id.to_base64(),
-        name: key.name,
-        sub_scope: (key.placement.scope.id() != root).then(|| key.placement.scope.id().to_base64()),
-    }
+fn listed(key: keys::Key, root: EntityId) -> Result<ListedKey, ApiFailure> {
+    let scope = key.placement.scope.id().map_err(ApiFailure::internal)?;
+    Ok(ListedKey { id: key.id.to_base64(), name: key.name, sub_scope: (scope != root).then(|| scope.to_base64()) })
 }

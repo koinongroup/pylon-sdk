@@ -95,7 +95,7 @@ async fn well_known(State(api): State<Arc<Api>>) -> Json<WellKnown> {
     // the relay the endpoint has made its home now, which iroh chose from those it was given.
     let relay = api.relays.home_from_the_start().cloned().or_else(|| api.endpoint.addr().relay_urls().next().cloned());
     Json(WellKnown {
-        station_event_version: Some(2),
+        station_event_version: Some(koinon_pylon_protocol::STATION_EVENT_VERSION),
         principal: Some(api.registry.principal),
         name: api.name.clone(),
         endpoint_id: public_key_text(&api.endpoint.id()),

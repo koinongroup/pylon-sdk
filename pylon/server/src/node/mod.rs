@@ -1,26 +1,21 @@
-//! The server node, with local compiled definitions, idempotent data migration and the
+//! The server node, with local compiled definitions and the
 //! policy under which the web app reads it.
 
 mod policy;
 
-use koinon_pylon_model::migration::LegacyNodeGrant;
 use std::sync::Arc;
 
-use ankurah::{
-    error::{NodeHaltReason, NodeReadinessError},
-    storage::StorageEngine,
-    Context, Node,
-};
+use ankurah::{error::NodeReadinessError, storage::StorageEngine, Context, Node};
 use ankurah_commons::{
     identity::{IdentityBinding, Principal},
-    records::{Closed, Created},
+    records::{Closed, Created, Title},
 };
 use ankurah_jwt_auth::{JwtAgent, JwtContext, JwtKeys, SigningKeys};
 use koinon_commons::devices::{Device, Media, Printer, Scale, Station};
 use koinon_pylon_model::{
     access::{ApiKey, Membership},
     jobs::{DeviceTask, PrintJob},
-    registry::{Scope, ScopeMember, StationAssignment},
+    registry::{NodeGrant, Scope, ScopeMember, StationAssignment},
 };
 
 pub(crate) use policy::PolicyError;
@@ -30,12 +25,6 @@ use crate::records::StoreError;
 /// Why the server's node did not open.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpenError {
-    #[error("the store's system did not load: {0}")]
-    System(#[from] NodeHaltReason),
-    #[error("the store's system could not be created: {0}")]
-    SystemCreation(#[source] anyhow::Error),
-    #[error("stored records could not be upgraded: {0:#}")]
-    Migration(#[source] anyhow::Error),
     #[error("the access policy was not stored: {0}")]
     Policy(#[from] PolicyError),
     #[error("the node did not become ready: {0}")]
@@ -44,10 +33,8 @@ pub(crate) enum OpenError {
     Binding(#[from] StoreError),
 }
 
-/// Opens the server's node on `engine`, creating its system when the store holds none, and
-/// answers it with the context the server reads and writes its records through, which no
-/// policy limits. The node's policy agent checks the requests the web app's node sends with
-/// the session tokens `session_keys` signs.
+/// Open the registry's durable node and return its privileged context.
+/// The policy agent checks the session token on requests from the web app.
 pub(crate) async fn open<SE>(engine: SE, session_keys: &SigningKeys) -> Result<(Node<SE, JwtAgent>, Context), OpenError>
 where
     SE: StorageEngine + Send + Sync + 'static,
@@ -57,16 +44,7 @@ where
     let agent = JwtAgent::new_ephemeral();
     agent.set_keys(JwtKeys::Signing(session_keys.clone()));
     let node = Node::new_durable(Arc::new(engine), agent.clone());
-    node.system.wait_loaded().await?;
-    if node.system.root().is_none() {
-        node.system.create().await.map_err(OpenError::SystemCreation)?;
-    }
-    node.system.wait_system_ready().await?;
     let privileged = Context::new_weak(&node, JwtContext::system());
-    let migrated = koinon_pylon_model::migration::upgrade_registry(&privileged).await.map_err(OpenError::Migration)?;
-    for id in migrated.invalid_media {
-        tracing::warn!(%id,"historical stock dimensions are invalid; retained original record without projecting stock");
-    }
     bind_models(&privileged).await?;
     policy::install(&agent, &node, session_keys, &policy::rules()?).await?;
     let context = node.context_async(JwtContext::system()).await?;
@@ -88,9 +66,10 @@ async fn bind_models(context: &Context) -> Result<(), StoreError> {
     context.resolve_model_id::<Closed>().await?;
     context.resolve_model_id::<ankurah_commons::records::Expiry>().await?;
     context.resolve_model_id::<Scope>().await?;
+    context.resolve_model_id::<Title>().await?;
     context.resolve_model_id::<ScopeMember>().await?;
     context.resolve_model_id::<StationAssignment>().await?;
-    context.resolve_model_id::<LegacyNodeGrant>().await?;
+    context.resolve_model_id::<NodeGrant>().await?;
     context.resolve_model_id::<Membership>().await?;
     context.resolve_model_id::<ApiKey>().await?;
     context.resolve_model_id::<DeviceTask>().await?;
@@ -109,7 +88,7 @@ pub(crate) mod tests {
     use crate::test_keys;
     use ankurah::{
         core::connector::{PeerSender, SendError},
-        proto::{AuthData, NodeMessage, NodeRequest, NodeRequestBody, NodeResponseBody, Presence, RequestId, PROTOCOL_VERSION},
+        proto::{AuthData, NodeMessage, NodeRequest, NodeRequestBody, NodeResponseBody, RequestId},
         EntityId,
     };
     use ankurah_jwt_auth::{Duration, JwtClaims};
@@ -117,7 +96,7 @@ pub(crate) mod tests {
     use koinon_pylon_protocol::rest::SESSION_REFUSED_ON_WEBSOCKET;
     use tokio::sync::mpsc;
 
-    /// A server's node on an SQLite store in memory, opened as the server opens its own.
+    /// A server's node on a temporary SQLite store, opened as the server opens its own.
     pub(crate) async fn opened() -> (Node<SqliteStorageEngine, JwtAgent>, Context) {
         open(SqliteStorageEngine::open_in_memory().await.unwrap(), &test_keys::session_keys()).await.unwrap()
     }
@@ -155,8 +134,9 @@ pub(crate) mod tests {
         /// A peer of `node`, presented to it as the web app's node presents itself.
         async fn of(node: &Node<SqliteStorageEngine, JwtAgent>) -> Peer {
             let (messages, answers) = mpsc::unbounded_channel();
-            let id = EntityId::random();
-            let presence = Presence { node_id: id, durable: false, system_root: None, protocol_version: PROTOCOL_VERSION };
+            let peer = Node::new(Arc::new(SqliteStorageEngine::open_in_memory().await.unwrap()), ankurah::PermissiveAgent::new());
+            let presence = peer.presence().await.unwrap();
+            let id = presence.node_id;
             node.register_peer(presence, Box::new(ToPeer { id, messages })).await.unwrap();
             Peer { id, answers }
         }
@@ -203,21 +183,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_store_opened_again_keeps_its_system_and_its_records() {
+    async fn reopening_the_registry_keeps_scope_identity_and_title() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("server.sqlite");
         let keys = test_keys::session_keys();
 
         let (node, context) = open(SqliteStorageEngine::open(&path).await.unwrap(), &keys).await.unwrap();
-        let root = node.system.root_id();
         let transaction = context.begin();
-        let scope = transaction.create(&Scope { title: "Acme".into() }).await.unwrap().id();
+        let (scope, _) = transaction.create(&(Scope {}, Title { title: "Acme".into() })).await.unwrap();
+        let id = scope.id();
         transaction.commit().await.unwrap();
         drop((context, node));
 
-        let (node, context) = open(SqliteStorageEngine::open(&path).await.unwrap(), &keys).await.unwrap();
-        assert_eq!(node.system.root_id(), root, "the system the store holds is loaded, not made anew");
-        let held: koinon_pylon_model::registry::ScopeView = context.get(scope).await.unwrap();
-        assert_eq!(held.title().unwrap(), "Acme");
+        let (_node, context) = open(SqliteStorageEngine::open(&path).await.unwrap(), &keys).await.unwrap();
+        let (scope, title) = context.get::<(Scope, Title)>(id).await.unwrap();
+        assert_eq!(scope.id(), id);
+        assert_eq!(title.title().unwrap(), "Acme");
     }
 }
