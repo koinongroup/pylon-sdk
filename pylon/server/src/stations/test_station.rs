@@ -13,7 +13,7 @@ use ankurah::{
     property::Ref,
     proto::{Attested, Event},
     storage::StorageEngine,
-    Component, Context, EntityId, Mutable, Node, PermissiveAgent,
+    Component, Context, EntityId, Node, PermissiveAgent,
 };
 use ankurah_commons::property::measure::Distance;
 use ankurah_storage_sqlite::SqliteStorageEngine;
@@ -30,10 +30,7 @@ use koinon_pylon_protocol::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::{
-    records::stage,
-    test_server::{TestServer, STATION_CLIENT},
-};
+use crate::test_server::{TestServer, STATION_CLIENT};
 
 pub(crate) struct StationNode {
     pub node: Node<SqliteStorageEngine, PermissiveAgent>,
@@ -83,14 +80,13 @@ impl StationNode {
 
     /// Makes a scale of `station`.
     pub async fn scale(&self, station: EntityId, name: &str) -> EntityId {
-        self.device_with(station, name, &Scale {}).await
+        self.device_with(station, name, Scale {}).await
     }
 
     /// Makes a device of `station` that also carries `component`.
-    pub async fn device_with<M: Component>(&self, station: EntityId, name: &str, component: &M) -> EntityId {
+    pub async fn device_with<M: Component>(&self, station: EntityId, name: &str, component: M) -> EntityId {
         let transaction = self.context.begin();
-        let created = transaction.create(&device(station, name)).await.unwrap();
-        stage(&self.context, created.entity(), component).await.unwrap();
+        let (created, _) = transaction.create(&(device(station, name), component)).await.unwrap();
         let id = created.id();
         transaction.commit().await.unwrap();
         id

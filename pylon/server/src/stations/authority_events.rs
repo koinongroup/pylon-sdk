@@ -302,8 +302,7 @@ pub(super) async fn check(context: &Context, events: &[Attested<Event>], key: Pu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::stage;
-    use ankurah::{property::Ref, storage::StorageEngine, Mutable};
+    use ankurah::{property::Ref, storage::StorageEngine};
     use ankurah_commons::property::RefList;
 
     struct Fixture {
@@ -319,29 +318,31 @@ mod tests {
             let (source, context) = crate::node::tests::opened().await;
             let key = PublicKey::from_bytes(*iroh::SecretKey::generate().public().as_bytes()).unwrap();
             let transaction = context.begin();
-            let station = transaction.create(&Station { public_key: key, name: "Bench".into() }).await.unwrap();
-            stage(
-                &context,
-                station.entity(),
-                &Principal { kind: PrincipalKind::Application, handle: "bench".into(), display_name: "Bench".into() },
-            )
-            .await
-            .unwrap();
-            stage(&context, station.entity(), &KeyOwnership { key: Identity::Ed25519(*key.as_bytes()) }).await.unwrap();
-            let station = station.id();
-            let registry = EntityId::from_bytes([9; 32]);
-            let grant = transaction
-                .create(&Grant {
-                    grantor: station.into(),
-                    grantee: registry.into(),
-                    parent: None,
-                    may_delegate: true,
-                    permissions: RefList(vec![EntityId::from_bytes([7; 32])]),
-                    targets: RefList(vec![station]),
-                })
+            let owner = KeyOwnership { key: Identity::Ed25519(*key.as_bytes()) };
+            let (station, _, _) = transaction
+                .create(&(
+                    Station { public_key: key, name: "Bench".into() },
+                    Principal { kind: PrincipalKind::Application, handle: "bench".into(), display_name: "Bench".into() },
+                    owner.clone(),
+                ))
                 .await
                 .unwrap();
-            stage(&context, grant.entity(), &KeyOwnership { key: Identity::Ed25519(*key.as_bytes()) }).await.unwrap();
+            let station = station.id();
+            let registry = EntityId::from_bytes([9; 32]);
+            let (grant, _) = transaction
+                .create(&(
+                    Grant {
+                        grantor: station.into(),
+                        grantee: registry.into(),
+                        parent: None,
+                        may_delegate: true,
+                        permissions: RefList(vec![EntityId::from_bytes([7; 32])]),
+                        targets: RefList(vec![station]),
+                    },
+                    owner,
+                ))
+                .await
+                .unwrap();
             let grant = grant.id();
             transaction.commit().await.unwrap();
             Self { source, context, key, station, registry, grant }
@@ -385,13 +386,15 @@ mod tests {
         server.import_events(&events).await.unwrap();
         let transaction = fixture.context.begin();
         let grant = transaction.get::<Grant>(&fixture.grant).await.unwrap();
-        stage(
-            &fixture.context,
-            grant.entity(),
-            &Closed { closed: Some(now()), by: Some(Ref::new(fixture.station)), outcome: Some("withdrawn".into()), reason: None },
-        )
-        .await
-        .unwrap();
+        grant
+            .add_components(Closed {
+                closed: Some(now()),
+                by: Some(Ref::new(fixture.station)),
+                outcome: Some("withdrawn".into()),
+                reason: None,
+            })
+            .await
+            .unwrap();
         transaction.commit().await.unwrap();
         let events = fixture.events(fixture.grant).await;
         check(&context, &events[1..], fixture.key, fixture.registry).await.unwrap();
@@ -458,13 +461,15 @@ mod tests {
         assert_eq!(registrations::open_in_scope_for(&fixture.context, scope.id, fixture.registry).await.unwrap().len(), 1);
         let transaction = fixture.context.begin();
         let grant = transaction.get::<Grant>(&fixture.grant).await.unwrap();
-        stage(
-            &fixture.context,
-            grant.entity(),
-            &Closed { closed: Some(now()), by: Some(fixture.station.into()), outcome: Some("withdrawn".into()), reason: None },
-        )
-        .await
-        .unwrap();
+        grant
+            .add_components(Closed {
+                closed: Some(now()),
+                by: Some(fixture.station.into()),
+                outcome: Some("withdrawn".into()),
+                reason: None,
+            })
+            .await
+            .unwrap();
         transaction.commit().await.unwrap();
         assert!(registrations::open_for(&fixture.context, &fixture.key.text(), fixture.registry).await.unwrap().is_none());
         assert!(registrations::open_in_scope_for(&fixture.context, scope.id, fixture.registry).await.unwrap().is_empty());

@@ -370,7 +370,7 @@ async fn zero_width_stock_is_refused_before_any_event_is_stored() {
         station.register(&server, "owner", RegistrationScope::First { name: koinon_pylon_protocol::Name::new("Shop").unwrap() }).await;
     let invalid = station
         .records
-        .device_with(record, "Invalid stock", &Media { name: "bad".into(), width: Distance::from_meters(0.0).unwrap(), height: None })
+        .device_with(record, "Invalid stock", Media { name: "bad".into(), width: Distance::from_meters(0.0).unwrap(), height: None })
         .await;
     assert_eq!(refusal_code(station.push(&[record, invalid]).await), RefusalCode::BadRequest);
     assert!(crate::records::get::<Device>(&server.context, invalid).await.unwrap().is_none());

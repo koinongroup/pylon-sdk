@@ -8,11 +8,10 @@ use ankurah::{
     ankql::ast::{Expr, Parsed, Selection},
     component::Projection,
     core::schema::registration::RegistrationError,
-    entity::LocalTrxEntity,
     error::{MutationError, RetrievalError},
     property::PropertyAccessError,
     transaction::Transaction,
-    Component, Context, EntityId, Mutable, View,
+    Component, Context, EntityId, View,
 };
 use ankurah_commons::{
     property::Timestamp,
@@ -110,25 +109,22 @@ pub(crate) fn is_closed(view: Result<ClosedView, RetrievalError>) -> Result<bool
     })
 }
 
-/// Initialize a component on an in-flight record. Reclosing a reopened
-/// record also writes the existing Closed component.
-pub(crate) async fn stage<M: Component>(context: &Context, entity: &LocalTrxEntity, component: &M) -> Result<(), StoreError> {
-    let model = context.resolve_model_id::<M>().await?;
-    component.initialize_new_entity(entity, model, entity.node_epoch())?;
-    Ok(())
-}
-
-/// Closes the record `id`, which carries the component `M`, in `transaction`: gives its
-/// entity the Ankurah Commons' `Closed`, or, on an entity a reopening left with an empty one,
-/// fills it.
-pub(crate) async fn close<M: Component>(
-    context: &Context,
-    transaction: &Transaction,
-    id: EntityId,
-    closed: &Closed,
-) -> Result<(), StoreError> {
+/// Close an existing record of type M. A reopened record still carries Closed.
+pub(crate) async fn close<M: Component>(transaction: &Transaction, id: EntityId, closing: Closed) -> Result<(), StoreError> {
     let record = transaction.get::<M>(&id).await?;
-    stage(context, record.entity(), closed).await
+    match transaction.get::<Closed>(&id).await {
+        Ok(closed) => {
+            closed.closed()?.set(&closing.closed)?;
+            closed.by()?.set(&closing.by)?;
+            closed.outcome()?.set(&closing.outcome)?;
+            closed.reason()?.set(&closing.reason)?;
+        }
+        Err(RetrievalError::MissingComponent { .. }) => {
+            record.add_components(closing).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 /// The SHA-256 of `bytes` as 64 lower-case hexadecimal digits: the form the model keeps a digest

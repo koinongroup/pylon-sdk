@@ -95,7 +95,7 @@ fn read(record: &ApiKeyView) -> Result<Option<(Key, bool)>, StoreError> {
 pub(crate) async fn revoke(context: &Context, id: EntityId, person: EntityId) -> Result<(), StoreError> {
     let transaction = context.begin();
     let revoked = Closed { closed: Some(now()), by: Some(Ref::new(person)), outcome: Some("revoked".into()), reason: None };
-    close::<ApiKey>(context, &transaction, id, &revoked).await?;
+    close::<ApiKey>(&transaction, id, revoked).await?;
     transaction.commit().await?;
     Ok(())
 }

@@ -135,7 +135,7 @@ async fn register_in(
 pub(crate) async fn sign_out(context: &Context, id: EntityId) -> Result<(), StoreError> {
     let transaction = context.begin();
     let signed_out = Closed { closed: Some(now()), by: None, outcome: Some("signed_out".into()), reason: None };
-    close::<NodeGrant>(context, &transaction, id, &signed_out).await?;
+    close::<NodeGrant>(&transaction, id, signed_out).await?;
     transaction.commit().await?;
     Ok(())
 }

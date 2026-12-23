@@ -73,8 +73,7 @@ fn prints(station: &FakeStation) -> Vec<RequestToStation> {
 // exercise that approval through unsigned legacy requests.
 #[tokio::test]
 async fn a_stream_registration_never_sends_jobs_on_a_json_connection() {
-    use crate::{records::stage, registry::registrations};
-    use ankurah::Mutable;
+    use crate::registry::registrations;
     use ankurah_commons::{
         authority::Grant,
         identity::{KeyOwnership, Principal, PrincipalKind},
@@ -92,29 +91,30 @@ async fn a_stream_registration_never_sends_jobs_on_a_json_connection() {
         KeyOwnership { key: Identity::Ed25519(*koinon_pylon_protocol::public_key_from_text(&bench.station.key).unwrap().as_bytes()) };
     let transaction = context.begin();
     let station = transaction.get::<Station>(&bench.record).await.unwrap();
-    stage(
-        context,
-        station.entity(),
-        &Principal { kind: PrincipalKind::Application, handle: "station".into(), display_name: "Station".into() },
-    )
-    .await
-    .unwrap();
-    stage(context, station.entity(), &owner).await.unwrap();
-    let grant = transaction
-        .create(&Grant {
-            grantor: bench.record.into(),
-            grantee: application.into(),
-            parent: None,
-            may_delegate: true,
-            permissions: RefList(vec![
-                koinon_commons::requests::component_id::<DoPrint>(),
-                koinon_commons::requests::component_id::<DoWeigh>(),
-            ]),
-            targets: RefList(vec![bench.record]),
-        })
+    station
+        .add_components((
+            Principal { kind: PrincipalKind::Application, handle: "station".into(), display_name: "Station".into() },
+            owner.clone(),
+        ))
         .await
         .unwrap();
-    stage(context, grant.entity(), &owner).await.unwrap();
+    transaction
+        .create(&(
+            Grant {
+                grantor: bench.record.into(),
+                grantee: application.into(),
+                parent: None,
+                may_delegate: true,
+                permissions: RefList(vec![
+                    koinon_commons::requests::component_id::<DoPrint>(),
+                    koinon_commons::requests::component_id::<DoWeigh>(),
+                ]),
+                targets: RefList(vec![bench.record]),
+            },
+            owner,
+        ))
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
     registrations::register_for(context, &bench.station.key, bench.record, application, legacy.placement, legacy.registered_by)
         .await
@@ -414,7 +414,7 @@ async fn a_station_that_retired_its_record_is_not_listed_and_its_devices_are_not
     let bench = bench(Answers::default()).await;
     let transaction = bench.station.records.context.begin();
     let retired = Closed { closed: Some(now()), by: None, outcome: Some("retired".into()), reason: None };
-    close::<Station>(&bench.station.records.context, &transaction, bench.record, &retired).await.unwrap();
+    close::<Station>(&transaction, bench.record, retired).await.unwrap();
     transaction.commit().await.unwrap();
     assert_eq!(bench.station.push(&[bench.record]).await, Reply::Answer(Pushed { count: 2 }));
 

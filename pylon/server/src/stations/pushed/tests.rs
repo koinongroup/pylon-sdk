@@ -100,7 +100,7 @@ async fn a_device_that_carries_a_component_of_the_servers_records_is_refused() {
     let (_server, context) = crate::node::tests::opened().await;
     let station = StationNode::new().await;
     let record = station.station(KEY).await;
-    let forged = station.device_with(record, "Forged", &NodeGrant { public_key: KEY.into() }).await;
+    let forged = station.device_with(record, "Forged", NodeGrant { public_key: KEY.into() }).await;
 
     assert!(matches!(refusal(checked(&context, &station.events(&[record, forged]).await, record).await), NotOwn::Component { .. }));
 }
