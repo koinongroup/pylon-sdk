@@ -112,7 +112,7 @@ impl Sender {
         let directory = directory.as_ref().to_owned();
         state::private_directory(&directory)?;
         let key = state::load_key(&directory.join("identity.key"))?;
-        let stations = state::load_stations(&directory.join("stations.json"))?;
+        let stations = state::load_stations(&directory.join("stations-v2.json"))?;
         let (application, events, storage) = state::own_principal(&directory, &key, name.as_str()).await?;
         let relays = if options.local_only { RelayMap::empty() } else { known_relays() };
         let mut builder = Endpoint::builder(presets::Minimal)
@@ -166,7 +166,7 @@ impl Sender {
             };
             let mut stations = self.stations.clone();
             stations.insert(station.endpoint.clone(), station.clone());
-            state::save_stations(&self.directory.join("stations.json"), &stations)
+            state::save_stations(&self.directory.join("stations-v2.json"), &stations)
                 .map_err(|error| Error::PairingNotSaved(error.to_string()))?;
             self.stations = stations;
             Ok(station)
@@ -239,11 +239,10 @@ impl Sender {
     }
 
     async fn ask<A: InEnvelope>(&self, connection: &Connection, request: &DirectRequest, document: Option<&[u8]>) -> Result<A, Error> {
-        let bytes = request.envelope().map_err(before)?;
+        let (id, bytes) = request.request_frame().map_err(before)?;
         if bytes.len() > protocol::MAX_ENVELOPE_TO_STATION_LEN {
             return Err(before("request exceeds 64 KiB"));
         }
-        let id = protocol::request_id(&bytes).map_err(before)?;
         let (mut send, mut recv) = tokio::time::timeout(self.options.request_timeout, connection.open_bi())
             .await
             .map_err(|_| before("opening the request stream timed out"))?
@@ -259,10 +258,11 @@ impl Sender {
             };
             let response = async {
                 let bytes = protocol::read_frame_bytes(&mut recv, protocol::MAX_REPLY_LEN).await.map_err(uncertain)?;
-                if protocol::response_id(&bytes).map_err(uncertain)? != id {
+                let received = protocol::Received::read(&bytes).map_err(uncertain)?;
+                if received.response_id().map_err(uncertain)? != id {
                     return Err(uncertain("reply belongs to another request"));
                 }
-                match Reply::<A>::read(&bytes).map_err(uncertain)? {
+                match Reply::<A>::from_envelope(received).map_err(uncertain)? {
                     Reply::Answer(answer) => Ok(answer),
                     Reply::Refusal(error) => Err(Error::Refused(error)),
                     Reply::NotUnderstood { components } => Err(Error::NotUnderstood(components)),

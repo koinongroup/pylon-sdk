@@ -6,13 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ankurah::{
     ankql::ast::{Expr, Parsed, Selection},
+    component::Projection,
     core::schema::registration::RegistrationError,
-    entity::{Entity, LocalTrxEntity},
     error::{MutationError, RetrievalError},
-    model::Mutable,
-    property::PropertyError,
+    property::PropertyAccessError,
     transaction::Transaction,
-    Context, EntityId, Model, View,
+    Component, Context, EntityId, View,
 };
 use ankurah_commons::{
     property::Timestamp,
@@ -33,11 +32,23 @@ pub(crate) enum StoreError {
     #[error("the store could not write records: {0}")]
     Mutation(Box<MutationError>),
     #[error("a record's property does not read as its model declares: {0}")]
-    Property(Box<PropertyError>),
+    Property(Box<PropertyAccessError>),
     #[error("a model did not bind to its minted definition: {0}")]
     Registration(Box<RegistrationError>),
     #[error("the system gave no random bytes: {0}")]
     Randomness(getrandom::Error),
+}
+
+impl From<ankurah::types::LocalReferenceError> for StoreError {
+    fn from(error: ankurah::types::LocalReferenceError) -> Self {
+        ankurah::property::PropertyAccessError::from(ankurah::types::PropertyError::from(error)).into()
+    }
+}
+
+impl From<ankurah::types::PropertyError> for StoreError {
+    fn from(error: ankurah::types::PropertyError) -> Self {
+        PropertyAccessError::from(error).into()
+    }
 }
 
 impl From<RetrievalError> for StoreError {
@@ -52,8 +63,8 @@ impl From<MutationError> for StoreError {
     }
 }
 
-impl From<PropertyError> for StoreError {
-    fn from(error: PropertyError) -> Self {
+impl From<PropertyAccessError> for StoreError {
+    fn from(error: PropertyAccessError) -> Self {
         StoreError::Property(Box::new(error))
     }
 }
@@ -72,18 +83,17 @@ pub(crate) fn query(text: &str, values: impl IntoIterator<Item = Expr<Parsed>>) 
 }
 
 /// The entity seen through its component `V`, or None when the entity does not carry it.
-pub(crate) fn component<V: View>(entity: &Entity) -> Result<Option<V>, RetrievalError> {
-    match entity.cast::<V>() {
+pub(crate) fn component<V: View>(view: Result<V, RetrievalError>) -> Result<Option<V>, RetrievalError> {
+    match view {
         Ok(view) => Ok(Some(view)),
         Err(RetrievalError::MissingComponent { .. }) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// The record `id` seen through its component `V`, or None when the node holds no such
-/// entity or the entity does not carry the component.
-pub(crate) async fn get<V: View>(context: &Context, id: EntityId) -> Result<Option<V>, RetrievalError> {
-    match context.get::<V>(id).await {
+/// Read the requested components. A missing record or component yields None.
+pub(crate) async fn get<P: Projection>(context: &Context, id: EntityId) -> Result<Option<P::Views>, RetrievalError> {
+    match context.get::<P>(id).await {
         Ok(view) => Ok(Some(view)),
         Err(RetrievalError::EntityNotFound(_) | RetrievalError::MissingComponent { .. }) => Ok(None),
         Err(error) => Err(error),
@@ -92,28 +102,29 @@ pub(crate) async fn get<V: View>(context: &Context, id: EntityId) -> Result<Opti
 
 /// Whether a record has ended: it carries the Ankurah Commons' `Closed`, with a time. A record
 /// that was reopened carries `Closed` with every field empty, and is open.
-pub(crate) fn is_closed(entity: &Entity) -> Result<bool, StoreError> {
-    Ok(match component::<ClosedView>(entity)? {
+pub(crate) fn is_closed(view: Result<ClosedView, RetrievalError>) -> Result<bool, StoreError> {
+    Ok(match component(view)? {
         Some(closed) => closed.closed()?.is_some(),
         None => false,
     })
 }
 
-/// Gives `entity`, which `context`'s transaction creates or edits, the component `component`
-/// as one more of its components. Ankurah has no typed way yet to create an entity with
-/// several components, or to add one to an entity, in one step.
-pub(crate) async fn stage<M: Model>(context: &Context, entity: &LocalTrxEntity, component: &M) -> Result<(), StoreError> {
-    let model = context.resolve_model_id::<M>().await?;
-    component.initialize_new_entity(entity, model, entity.system_epoch())?;
-    Ok(())
-}
-
-/// Closes the record `id`, which carries the component `M`, in `transaction`: gives its
-/// entity the Ankurah Commons' `Closed`, or, on an entity a reopening left with an empty one,
-/// fills it.
-pub(crate) async fn close<M: Model>(context: &Context, transaction: &Transaction, id: EntityId, closed: &Closed) -> Result<(), StoreError> {
+/// Close an existing record of type M. A reopened record still carries Closed.
+pub(crate) async fn close<M: Component>(transaction: &Transaction, id: EntityId, closing: Closed) -> Result<(), StoreError> {
     let record = transaction.get::<M>(&id).await?;
-    stage(context, record.entity(), closed).await
+    match transaction.get::<Closed>(&id).await {
+        Ok(closed) => {
+            closed.closed()?.set(&closing.closed)?;
+            closed.by()?.set(&closing.by)?;
+            closed.outcome()?.set(&closing.outcome)?;
+            closed.reason()?.set(&closing.reason)?;
+        }
+        Err(RetrievalError::MissingComponent { .. }) => {
+            record.add_components(closing).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 /// The SHA-256 of `bytes` as 64 lower-case hexadecimal digits: the form the model keeps a digest

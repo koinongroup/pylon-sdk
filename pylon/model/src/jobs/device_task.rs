@@ -44,11 +44,7 @@ pub struct DeviceTask {
     /// failed. A station writes `device_failed` when the device, or the system software in
     /// front of it, refused the job; `device_timeout` when it did not answer in time; and
     /// `interrupted` when the station broke the attempt off part way, as when it stopped, before
-    /// the attempt's document went. Pylon 0.1.0 wrote these words of attempts that may
-    /// have printed: `interrupted` of every attempt it found unfinished as it started,
-    /// `device_timeout` when it stopped `lp` at its time limit, and `device_failed` whenever `lp`
-    /// failed, which `lp` also does once CUPS has the document. Of its failures, only one whose
-    /// `lp` never started printed nothing for certain.
+    /// the attempt's document went.
     #[active_type(LWW)]
     pub failure_code: Option<String>,
     /// What the device, or the system software in front of it, said of the failure.
@@ -60,9 +56,7 @@ pub struct DeviceTask {
     #[active_type(LWW)]
     pub finished: Option<Timestamp>,
     /// The job in CUPS that the latest attempt makes, which a station keeps to find out what
-    /// became of an attempt whose outcome it did not record. None on a registration server,
-    /// and on the records of a station that sent each document in one request, as Pylon 0.1.0
-    /// did, which name no job CUPS could be asked about.
+    /// became of an attempt whose outcome it did not record. None on a registration server.
     #[active_type(LWW)]
     pub cups_job: Option<CupsJob>,
 }

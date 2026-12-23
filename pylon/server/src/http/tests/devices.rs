@@ -35,7 +35,10 @@ async fn bench(answers: Answers) -> Bench {
 }
 
 async fn bench_as(answers: Answers, secret: iroh::SecretKey) -> Bench {
-    let server = TestServer::start().await;
+    bench_on(TestServer::start().await, answers, secret).await
+}
+
+async fn bench_on(server: TestServer, answers: Answers, secret: iroh::SecretKey) -> Bench {
     let owner = server.session("owner").await;
     let scope = server.scope(&owner, "Acme").await;
     let station = FakeStation::connect_as(&server, secret, answers).await;
@@ -66,20 +69,18 @@ fn prints(station: &FakeStation) -> Vec<RequestToStation> {
     station.received.lock().unwrap().iter().filter(|request| matches!(request, RequestToStation::Print { .. })).cloned().collect()
 }
 
-// A restored v1 connection may share the station key with a newer approval, but cannot
+// A JSON connection may share the station key with a newer approval, but cannot
 // exercise that approval through unsigned legacy requests.
 #[tokio::test]
-async fn a_v2_registration_never_sends_jobs_on_a_v1_connection() {
-    use crate::{records::stage, registry::registrations};
-    use ankurah::model::Mutable;
+async fn a_stream_registration_never_sends_jobs_on_a_json_connection() {
+    use crate::registry::registrations;
     use ankurah_commons::{
         authority::Grant,
-        envelope::EnvelopeComponent,
         identity::{KeyOwnership, Principal, PrincipalKind},
         property::{Identity, RefList},
     };
     use koinon_commons::jobs::operations::{DoPrint, DoWeigh};
-    use koinon_pylon_model::jobs::DeviceTaskView;
+    use koinon_pylon_model::jobs::DeviceTask;
 
     let bench = bench(Answers::default()).await;
     let context = &bench.server.context;
@@ -90,26 +91,30 @@ async fn a_v2_registration_never_sends_jobs_on_a_v1_connection() {
         KeyOwnership { key: Identity::Ed25519(*koinon_pylon_protocol::public_key_from_text(&bench.station.key).unwrap().as_bytes()) };
     let transaction = context.begin();
     let station = transaction.get::<Station>(&bench.record).await.unwrap();
-    stage(
-        context,
-        station.entity(),
-        &Principal { kind: PrincipalKind::Application, handle: "station".into(), display_name: "Station".into() },
-    )
-    .await
-    .unwrap();
-    stage(context, station.entity(), &owner).await.unwrap();
-    let grant = transaction
-        .create(&Grant {
-            grantor: bench.record.into(),
-            grantee: application.into(),
-            parent: None,
-            may_delegate: true,
-            permissions: RefList(vec![DoPrint::id(), DoWeigh::id()]),
-            targets: RefList(vec![bench.record]),
-        })
+    station
+        .add_components((
+            Principal { kind: PrincipalKind::Application, handle: "station".into(), display_name: "Station".into() },
+            owner.clone(),
+        ))
         .await
         .unwrap();
-    stage(context, grant.entity(), &owner).await.unwrap();
+    transaction
+        .create(&(
+            Grant {
+                grantor: bench.record.into(),
+                grantee: application.into(),
+                parent: None,
+                may_delegate: true,
+                permissions: RefList(vec![
+                    koinon_commons::requests::component_id::<DoPrint>(),
+                    koinon_commons::requests::component_id::<DoWeigh>(),
+                ]),
+                targets: RefList(vec![bench.record]),
+            },
+            owner,
+        ))
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
     registrations::register_for(context, &bench.station.key, bench.record, application, legacy.placement, legacy.registered_by)
         .await
@@ -124,19 +129,19 @@ async fn a_v2_registration_never_sends_jobs_on_a_v1_connection() {
         assert_eq!((status, &error["code"]), (StatusCode::FORBIDDEN, &json!("not_authorized")), "{path}: {error}");
     }
     assert!(bench.station.received.lock().unwrap().is_empty());
-    assert!(context.fetch::<DeviceTaskView>("true").await.unwrap().is_empty());
+    assert!(context.fetch::<DeviceTask>("true").await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_v1_approval_never_sends_jobs_on_a_v2_connection() {
+async fn a_station_wide_approval_never_sends_jobs_on_a_stream_connection() {
     use koinon_pylon_protocol::{
-        read_frame_bytes, write_frame_bytes, InEnvelope, RegistryHello, RequestToRegistry, ALPN_2, MAX_REPLY_LEN,
-        MAX_REQUEST_TO_REGISTRY_LEN,
+        read_frame_bytes, write_frame_bytes, InEnvelope, RegistryHello, RequestToRegistry, MAX_REPLY_LEN, MAX_REQUEST_TO_REGISTRY_LEN,
+        REGISTRY_ALPN,
     };
 
     let secret = iroh::SecretKey::generate();
     let bench = bench_as(Answers::default(), secret.clone()).await;
-    let (_endpoint, connection) = bench.server.dial_under(secret, ALPN_2).await;
+    let (_endpoint, connection) = bench.server.dial_under(secret, REGISTRY_ALPN).await;
     // A Hello response proves the server has selected this replacement connection.
     let (mut send, mut recv) = connection.open_bi().await.unwrap();
     write_frame_bytes(&mut send, &RequestToRegistry::Hello.envelope().unwrap(), MAX_REQUEST_TO_REGISTRY_LEN).await.unwrap();
@@ -189,6 +194,27 @@ async fn a_repeat_of_a_job_id_is_answered_with_the_earlier_report_and_prints_not
 
     assert_eq!(first, again);
     assert_eq!(prints(&bench.station).len(), 1);
+}
+
+// Build the store with the same calls a client makes, then reopen it without a station.
+#[tokio::test]
+async fn a_restart_preserves_the_key_and_the_sent_print_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite");
+    let key = iroh::SecretKey::generate();
+    let server = TestServer::start_on(&path, key.clone()).await;
+    let bench = bench_on(server, Answers::default(), iroh::SecretKey::generate()).await;
+    let request = print(bench.printer, "1001", b"^XA^XZ", "application/x-zpl2");
+    let auth = bench.key.clone();
+    let first = bench.server.request(Method::POST, "/api/print", Some(&auth), Some(request.clone())).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first.1["state"], "sent");
+    assert_eq!(prints(&bench.station).len(), 1);
+    drop(bench);
+
+    let reopened = TestServer::start_on(&path, key).await;
+    let again = reopened.request(Method::POST, "/api/print", Some(&auth), Some(request)).await;
+    assert_eq!(again, first);
 }
 
 // A key placed in a sub-scope finds its jobs by that sub-scope as well as by the scope.
@@ -388,7 +414,7 @@ async fn a_station_that_retired_its_record_is_not_listed_and_its_devices_are_not
     let bench = bench(Answers::default()).await;
     let transaction = bench.station.records.context.begin();
     let retired = Closed { closed: Some(now()), by: None, outcome: Some("retired".into()), reason: None };
-    close::<Station>(&bench.station.records.context, &transaction, bench.record, &retired).await.unwrap();
+    close::<Station>(&transaction, bench.record, retired).await.unwrap();
     transaction.commit().await.unwrap();
     assert_eq!(bench.station.push(&[bench.record]).await, Reply::Answer(Pushed { count: 2 }));
 

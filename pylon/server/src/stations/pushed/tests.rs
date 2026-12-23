@@ -1,5 +1,5 @@
 use ankurah::proto::{AuthorId, BackendOperation, Clock, Operation, OperationSet};
-use koinon_pylon_model::migration::LegacyNodeGrant;
+use koinon_pylon_model::registry::NodeGrant;
 
 use super::*;
 use crate::stations::test_station::StationNode;
@@ -29,6 +29,26 @@ async fn a_push_of_the_stations_record_and_its_devices_passes_and_imports() {
     checked(&context, &events, record).await.unwrap();
 
     server.import_events(&events).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_station_fixture_imports_with_its_original_event_ids() {
+    use ankurah::storage::StorageEngine;
+    use koinon_pylon_protocol::RequestToServer;
+    let push = include_str!("../../../../protocol/src/connection/push.json");
+    let RequestToServer::PushEvents { events } = serde_json::from_str(push).unwrap() else { panic!("expected a push") };
+    let (server, context) = crate::node::tests::opened().await;
+    let station = events[0].payload.entity_id;
+    checked(&context, &events, station).await.unwrap();
+    server.import_events(&events).await.unwrap();
+    assert_eq!(events.len(), 3);
+    for event in &events {
+        let stored = server.storage.dump_entity_events(event.payload.entity_id).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].payload.id(), event.payload.id());
+    }
+    let media = context.get::<koinon_commons::devices::Media>(events[1].payload.entity_id).await.unwrap();
+    assert_eq!(media.width().unwrap().meters(), 101.6 / 1000.0);
 }
 
 #[tokio::test]
@@ -80,7 +100,7 @@ async fn a_device_that_carries_a_component_of_the_servers_records_is_refused() {
     let (_server, context) = crate::node::tests::opened().await;
     let station = StationNode::new().await;
     let record = station.station(KEY).await;
-    let forged = station.device_with(record, "Forged", &LegacyNodeGrant { public_key: KEY.into() }).await;
+    let forged = station.device_with(record, "Forged", NodeGrant { public_key: KEY.into() }).await;
 
     assert!(matches!(refusal(checked(&context, &station.events(&[record, forged]).await, record).await), NotOwn::Component { .. }));
 }

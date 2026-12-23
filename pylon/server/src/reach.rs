@@ -3,24 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ankurah::{Context, EntityId, View};
-use ankurah_commons::{
-    graph::{DynEdgeView, EDGE_KINDS},
-    scopes::ScopeView,
-};
-use koinon_pylon_model::registry::ScopeMember;
+use ankurah::{Context, EntityId};
+use ankurah_commons::{graph::DynEdge, records::Title, scopes::Scope};
+use koinon_pylon_model::registry::{subscope_kind, ScopeMember};
 
 use crate::records::{is_closed, StoreError};
-
-pub(crate) fn subscope_kind() -> EntityId {
-    EDGE_KINDS
-        .iter()
-        .find(|kind| kind.name == "subscope_of")
-        .expect("Commons supplies the subscope_of edge kind")
-        .id
-        .parse()
-        .expect("minted edge kind ID")
-}
 
 /// One consistent view of the scope graph for a request. Closed scopes and edges confer no reach.
 #[derive(Default)]
@@ -31,17 +18,17 @@ pub(crate) struct ScopeGraph {
 
 impl ScopeGraph {
     pub async fn load(context: &Context) -> Result<Self, StoreError> {
-        let scopes: Vec<ScopeView> = context.fetch("true").await?;
+        let scopes = context.fetch::<(Scope, Title)>("true").await?;
         let mut graph = Self::default();
-        for scope in scopes {
-            if !is_closed(scope.entity())? {
-                graph.names.insert(scope.id(), scope.title()?);
+        for (scope, title) in scopes {
+            if !is_closed(scope.cast())? {
+                graph.names.insert(scope.id(), title.title()?);
             }
         }
         let kind = subscope_kind();
-        let edges: Vec<DynEdgeView> = context.fetch("true").await?;
+        let edges = context.fetch::<DynEdge>("true").await?;
         for edge in edges {
-            if edge.kind()?.id() != kind || is_closed(edge.entity())? {
+            if edge.kind()?.id()? != kind || is_closed(edge.cast())? {
                 continue;
             }
             let (child, parent) = (edge.from()?, edge.to()?);
@@ -77,7 +64,7 @@ impl ScopeGraph {
     }
 
     pub fn reaches(&self, holder: &ScopeMember, record: &ScopeMember) -> bool {
-        self.contains(holder.scope.id(), record.scope.id())
+        matches!((holder.scope.id(), record.scope.id()), (Ok(parent), Ok(child)) if self.contains(parent, child))
     }
 
     pub fn serves(&self, station: &ScopeMember, holder: &ScopeMember) -> bool {
@@ -88,7 +75,7 @@ impl ScopeGraph {
     /// job identity does not depend on query ordering.
     pub fn serving<'a>(&self, holders: &'a [ScopeMember], station: &ScopeMember) -> Option<&'a ScopeMember> {
         let mut served: Vec<_> = holders.iter().filter(|holder| self.serves(station, holder)).collect();
-        served.sort_by_key(|holder| holder.scope.id());
+        served.sort_by_key(|holder| holder.scope.id().ok());
         served.iter().copied().find(|candidate| {
             !served.iter().any(|other| other.scope != candidate.scope && self.reaches(other, candidate) && !self.reaches(candidate, other))
         })

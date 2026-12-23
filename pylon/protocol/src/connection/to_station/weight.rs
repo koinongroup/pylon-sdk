@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{EnvelopeRefused, InEnvelope};
 
 /// What a scale read: the answer to [`crate::RequestToStation::Weigh`], and to every weigh under
-/// version 2 and on the direct path, as the Commons' `ScaleReading`, which a registry passes on to
+/// version 3 and on the direct path, as the Commons' `ScaleReading`, which a registry passes on to
 /// the caller that asked. Its value is finite, because JSON has no number for
 /// anything else: serde_json would write it as `null`, and the reader would then fail to read
 /// the whole reply. So a station cannot make a weight of any other value, and one that does
@@ -24,17 +24,17 @@ pub struct Weight {
 impl InEnvelope for Weight {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
         use koinon_commons::devices::{ScaleReading, WeightValue};
-        crate::connection::envelope::answer(
-            id,
+        crate::connection::envelope::encode((
+            ankurah_commons::requests::Response { request_id: id },
             ScaleReading {
                 status: self.status.into(),
                 value: WeightValue::new(self.value).map_err(crate::connection::envelope::malformed)?,
                 unit: self.unit.into(),
             },
-        )
+        ))
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        let reading: koinon_commons::devices::ScaleReading = crate::connection::envelope::read_answer(received)?;
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        let reading: koinon_commons::devices::ScaleReading = received.answer()?;
         Self::new(reading.status.into(), reading.value.get(), reading.unit.into()).map_err(crate::connection::envelope::malformed)
     }
 }

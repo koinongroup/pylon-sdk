@@ -70,8 +70,8 @@ pub(crate) enum Database {
     Postgres(String),
     /// An SQLite file, for a run on one computer.
     SqliteFile(String),
-    /// An SQLite database in memory, which is gone when the server stops.
-    SqliteMemory,
+    /// A temporary SQLite database, removed when the server closes it.
+    SqliteTemporary,
 }
 
 /// The relay servers through which stations reach the server when they cannot reach it
@@ -299,7 +299,7 @@ impl Database {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             Ok(Database::Postgres(url.to_owned()))
         } else if url == "sqlite::memory:" {
-            Ok(Database::SqliteMemory)
+            Ok(Database::SqliteTemporary)
         } else if let Some(path) = url.strip_prefix("sqlite:").filter(|path| !path.is_empty()) {
             Ok(Database::SqliteFile(path.to_owned()))
         } else {

@@ -1,4 +1,4 @@
-//! A whole registration server for tests: its node on SQLite, in memory unless a test gives it a
+//! A whole registration server for tests: its node on SQLite, temporary unless a test gives it a
 //! store, a test identity provider, the iroh endpoint the server's binary makes, bound on the
 //! loopback address with no relay, and the API's routes, to which a test sends requests without
 //! a socket.
@@ -50,27 +50,28 @@ pub(crate) struct TestServer {
 impl TestServer {
     /// A server that waits on stations as the server does.
     pub async fn start() -> TestServer {
-        TestServer::started(None, Relays::Disabled, SqliteStorageEngine::open_in_memory().await.unwrap()).await
+        TestServer::started(None, Relays::Disabled, SqliteStorageEngine::open_in_memory().await.unwrap(), SecretKey::generate()).await
     }
 
     /// A server that waits on stations for `waits`, short enough for a test to see one end.
     pub async fn start_waiting(waits: Waits) -> TestServer {
-        TestServer::started(Some(waits), Relays::Disabled, SqliteStorageEngine::open_in_memory().await.unwrap()).await
+        TestServer::started(Some(waits), Relays::Disabled, SqliteStorageEngine::open_in_memory().await.unwrap(), SecretKey::generate())
+            .await
     }
 
     /// A server set to use `relays`, whose endpoint has reached none of them, as a server's has
     /// not before it first reaches its relay: this one's is bound with no relay.
     pub async fn start_with_relays(relays: Relays) -> TestServer {
-        TestServer::started(None, relays, SqliteStorageEngine::open_in_memory().await.unwrap()).await
+        TestServer::started(None, relays, SqliteStorageEngine::open_in_memory().await.unwrap(), SecretKey::generate()).await
     }
 
     /// A server on the records of the SQLite file at `store`, which it opens as the server opens
     /// its own.
-    pub async fn start_on(store: &Path) -> TestServer {
-        TestServer::started(None, Relays::Disabled, SqliteStorageEngine::open(store).await.unwrap()).await
+    pub async fn start_on(store: &Path, key: SecretKey) -> TestServer {
+        TestServer::started(None, Relays::Disabled, SqliteStorageEngine::open(store).await.unwrap(), key).await
     }
 
-    async fn started(waits: Option<Waits>, relays: Relays, engine: SqliteStorageEngine) -> TestServer {
+    async fn started(waits: Option<Waits>, relays: Relays, engine: SqliteStorageEngine, secret_key: SecretKey) -> TestServer {
         let provider = TestProvider::start().await;
         let (node, context) = node::open(engine, &test_keys::session_keys()).await.unwrap();
         let settings = Provider {
@@ -80,7 +81,6 @@ impl TestServer {
             web_client_ids: vec![WEB_CLIENT.into()],
             station_client_id: STATION_CLIENT.into(),
         };
-        let secret_key = SecretKey::generate();
         let registry = Arc::new(
             crate::registry::hosting::RegistryIdentity::load(&context, secret_key.clone(), SERVER_NAME, "koinon.cloud").await.unwrap(),
         );

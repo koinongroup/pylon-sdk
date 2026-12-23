@@ -1,9 +1,8 @@
-use crate::connection::envelope::{decode, malformed, operation};
+use crate::connection::envelope::{malformed, operation, selector, signed};
 use crate::{Asked, AskedPrint, EnvelopeRefused, InEnvelope, MAX_DOCUMENT_LEN};
 use ankurah::{property::Ref, EntityId};
 use ankurah_commons::{
-    envelope::{ContentRef, Envelope, EnvelopeComponent, Identity, Signature},
-    property::{Timestamp, Ulid},
+    property::{ContentRef, Timestamp, Ulid},
     records::Expiry,
     requests::Request,
 };
@@ -19,11 +18,19 @@ use koinon_commons::{
 };
 
 /// A top-level signed envelope, retaining its exact received bytes. This is not a component.
-#[derive(Debug, Clone)]
-pub struct SignedRequest(Envelope);
+#[derive(Clone)]
+pub struct SignedRequest {
+    entry: koinon_commons::requests::Entry,
+    bytes: std::sync::Arc<[u8]>,
+}
+impl std::fmt::Debug for SignedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedRequest").field("bytes", &self.bytes.len()).finish()
+    }
+}
 impl PartialEq for SignedRequest {
     fn eq(&self, rhs: &Self) -> bool {
-        self.0.bytes() == rhs.0.bytes()
+        self.bytes == rhs.bytes
     }
 }
 impl Eq for SignedRequest {}
@@ -32,32 +39,41 @@ impl SignedRequest {
     pub const CLOCK_SKEW_MS: i64 = 30_000;
     /// Unauthenticated selectors, used only to find the local records whose ownership is checked next.
     pub fn application(&self) -> Result<EntityId, EnvelopeRefused> {
-        Ok(self.0.get_and_not_understood::<ForApplication>()?.0.application.id())
+        Ok(selector::<ForApplication>(&self.entry)?.application.id()?)
     }
     pub fn grant(&self) -> Result<EntityId, EnvelopeRefused> {
-        Ok(self.0.get_and_not_understood::<ForGrant>()?.0.grant.id())
+        Ok(selector::<ForGrant>(&self.entry)?.grant.id()?)
     }
     pub fn station(&self) -> Result<EntityId, EnvelopeRefused> {
-        Ok(self.0.get_and_not_understood::<StationAssignment>()?.0.station.id())
+        Ok(selector::<StationAssignment>(&self.entry)?.station.id()?)
     }
     pub fn request_id(&self) -> Result<Ulid, EnvelopeRefused> {
-        Ok(self.0.get_and_not_understood::<Request>()?.0.request_id)
+        Ok(selector::<Request>(&self.entry)?.request_id)
     }
     pub fn bytes(&self) -> &[u8] {
-        self.0.bytes()
+        &self.bytes
     }
 }
 impl InEnvelope for SignedRequest {
     fn envelope_with_id(&self, _: Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
         Ok(self.bytes().to_vec())
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        let envelope = decode(received)?;
-        let op = operation(&envelope)?;
-        if ![DoPrint::id(), DoWeigh::id(), DoListDevices::id()].contains(&op) {
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        if !received.entities.is_empty() {
             return Err(EnvelopeRefused::Contradictory);
         }
-        Ok(Self(envelope))
+        let envelope = received.entry;
+        let op = operation(&envelope)?;
+        if ![
+            koinon_commons::requests::component_id::<DoPrint>(),
+            koinon_commons::requests::component_id::<DoWeigh>(),
+            koinon_commons::requests::component_id::<DoListDevices>(),
+        ]
+        .contains(&op)
+        {
+            return Err(EnvelopeRefused::Contradictory);
+        }
+        Ok(Self { entry: envelope, bytes: received.bytes.into() })
     }
 }
 /// Signs the named principal's request under a locally replicated grant, for exactly one station.
@@ -69,39 +85,45 @@ pub fn sign_request(
     expires_ms: i64,
     key: &SecretKey,
 ) -> Result<SignedRequest, EnvelopeRefused> {
-    let common = (
+    let (request, application, grant, assignment, expiry) = (
         Request { request_id: Ulid::new() },
         ForApplication { application: Ref::new(application) },
         ForGrant { grant: Ref::new(grant) },
         StationAssignment { station: Ref::new(station) },
         Expiry { expires: Timestamp::from_unix_millis(expires_ms) },
     );
-    let mut envelope = match asked {
+    let bytes = match asked {
         Asked::Print(print) => {
             if print.document_len > MAX_DOCUMENT_LEN {
                 return Err(malformed("document exceeds its limit"));
             }
-            Envelope::new((
-                common,
-                DoPrint {},
-                ForDevice { device: Ref::new(print.device) },
-                JobLabel { name: print.name.clone(), asked_by: print.asked_by.clone() },
-                PrintJob {
-                    job_id: print.job.clone(),
-                    document_format: print.document_format.clone(),
-                    copies: Copies::new(print.copies.get()).map_err(malformed)?,
-                    document: ContentRef { sha256: print.document_sha256, length: print.document_len },
-                },
-            ))
+            signed(
+                key,
+                None,
+                (
+                    request,
+                    application,
+                    grant,
+                    assignment,
+                    expiry,
+                    DoPrint {},
+                    ForDevice { device: Ref::new(print.device) },
+                    JobLabel { name: print.name.clone(), asked_by: print.asked_by.clone() },
+                    PrintJob {
+                        job_id: print.job.clone(),
+                        document_format: print.document_format.clone(),
+                        copies: Copies::new(print.copies.get()).map_err(malformed)?,
+                        document: ContentRef { sha256: print.document_sha256, length: print.document_len },
+                    },
+                ),
+            )
         }
-        Asked::Weigh { device } => Envelope::new((common, DoWeigh {}, ForDevice { device: Ref::new(*device) })),
-        Asked::ListDevices => Envelope::new((common, DoListDevices {})),
-    }
-    .map_err(malformed)?;
-    let signer = Identity::Ed25519(*key.public().as_bytes());
-    let signature = Signature::Ed25519(key.sign(&envelope.signed_bytes(&signer)).to_bytes());
-    envelope.add_signature(&signer, &signature).map_err(malformed)?;
-    Ok(SignedRequest(envelope))
+        Asked::Weigh { device } => {
+            signed(key, None, (request, application, grant, assignment, expiry, DoWeigh {}, ForDevice { device: Ref::new(*device) }))
+        }
+        Asked::ListDevices => signed(key, None, (request, application, grant, assignment, expiry, DoListDevices {})),
+    }?;
+    SignedRequest::read(&bytes)
 }
 
 /// The expected key comes from the named principal's validated local KeyOwnership record.
@@ -112,24 +134,32 @@ pub fn check_signed_request(
     station: EntityId,
     now_ms: i64,
 ) -> Result<Asked, SignedRequestRefused> {
-    let envelope = &request.0;
-    if !envelope.is_signed_by(&Identity::Ed25519(*expected_key.as_bytes())) {
+    let envelope = &request.entry;
+    if envelope.graph().require_final_signature(expected_key.as_bytes()).is_err() {
         return Err(SignedRequestRefused::BadSignature);
     }
-    type Common = (Request, ForApplication, ForGrant, StationAssignment, Expiry);
     let op = operation(envelope)?;
-    let (common, asked) = if op == DoPrint::id() {
-        let (common, _, device, label, print) =
-            envelope.get::<(Common, DoPrint, ForDevice, Option<JobLabel>, PrintJob)>().map_err(EnvelopeRefused::from)?;
+    let (assignment, expiry, asked) = if op == koinon_commons::requests::component_id::<DoPrint>() {
+        type Print = (Request, ForApplication, ForGrant, StationAssignment, Expiry, DoPrint, ForDevice, PrintJob);
+        let (assignment, expiry, device, print, label) = if envelope.has::<JobLabel>().map_err(EnvelopeRefused::from)? {
+            let (_, _, _, assignment, expiry, _, device, print, label) = envelope
+                .get::<(Request, ForApplication, ForGrant, StationAssignment, Expiry, DoPrint, ForDevice, PrintJob, JobLabel)>()
+                .map_err(EnvelopeRefused::from)?;
+            (assignment, expiry, device, print, Some(label))
+        } else {
+            let (_, _, _, assignment, expiry, _, device, print) = envelope.get::<Print>().map_err(EnvelopeRefused::from)?;
+            (assignment, expiry, device, print, None)
+        };
         if print.document.length > MAX_DOCUMENT_LEN {
             return Err(EnvelopeRefused::Malformed { reason: "document exceeds its limit".into() }.into());
         }
         let name = label.as_ref().map(|l| l.name.clone()).unwrap_or_else(|| print.job_id.clone());
         (
-            common,
+            assignment,
+            expiry,
             Asked::Print(AskedPrint {
                 job: print.job_id,
-                device: device.device.id(),
+                device: device.device.id().map_err(malformed)?,
                 name,
                 asked_by: label.and_then(|l| l.asked_by),
                 document_format: print.document_format,
@@ -138,19 +168,23 @@ pub fn check_signed_request(
                 document_len: print.document.length,
             }),
         )
-    } else if op == DoWeigh::id() {
-        let (common, _, device) = envelope.get::<(Common, DoWeigh, ForDevice)>().map_err(EnvelopeRefused::from)?;
-        (common, Asked::Weigh { device: device.device.id() })
-    } else if op == DoListDevices::id() {
-        let (common, _) = envelope.get::<(Common, DoListDevices)>().map_err(EnvelopeRefused::from)?;
-        (common, Asked::ListDevices)
+    } else if op == koinon_commons::requests::component_id::<DoWeigh>() {
+        let (_, _, _, assignment, expiry, _, device) = envelope
+            .get::<(Request, ForApplication, ForGrant, StationAssignment, Expiry, DoWeigh, ForDevice)>()
+            .map_err(EnvelopeRefused::from)?;
+        (assignment, expiry, Asked::Weigh { device: device.device.id().map_err(malformed)? })
+    } else if op == koinon_commons::requests::component_id::<DoListDevices>() {
+        let (_, _, _, assignment, expiry, _) = envelope
+            .get::<(Request, ForApplication, ForGrant, StationAssignment, Expiry, DoListDevices)>()
+            .map_err(EnvelopeRefused::from)?;
+        (assignment, expiry, Asked::ListDevices)
     } else {
         return Err(EnvelopeRefused::Contradictory.into());
     };
-    if common.3.station.id() != station {
+    if assignment.station.id().map_err(malformed)? != station {
         return Err(SignedRequestRefused::OtherStation);
     }
-    let expires_ms = common.4.expires.unix_millis();
+    let expires_ms = expiry.expires.unix_millis();
     if (expires_ms as i128) + (SignedRequest::CLOCK_SKEW_MS as i128) < now_ms as i128 {
         return Err(SignedRequestRefused::Expired { expires_ms });
     }

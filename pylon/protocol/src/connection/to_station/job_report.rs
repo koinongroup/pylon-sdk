@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{EnvelopeRefused, InEnvelope, TaskState};
 
 /// Where a job stands in the station's journal: the answer to
-/// [`crate::RequestToStation::Print`], and to every print under version 2 and on the direct path,
-/// which a registry passes on to the caller that sent the job. Under version 2 and on the direct
+/// [`crate::RequestToStation::Print`], and to every print under version 3 and on the direct path,
+/// which a registry passes on to the caller that sent the job. Under version 3 and on the direct
 /// path it is the Commons' `JobAttempt`, with its `JobFailure` when the attempt failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobReport {
@@ -26,21 +26,27 @@ impl InEnvelope for JobReport {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
         use ankurah_commons::property::Timestamp;
         use koinon_commons::jobs::{JobAttempt, JobFailure as Failure};
-        crate::connection::envelope::answer(
-            id,
-            (
-                JobAttempt {
-                    state: self.state,
-                    accepted: Timestamp::from_unix_millis(self.accepted_ms),
-                    finished: self.finished_ms.map(Timestamp::from_unix_millis),
-                },
-                self.failure.as_ref().map(|f| Failure { code: f.code.clone(), message: f.message.clone() }),
-            ),
-        )
+        let attempt = JobAttempt {
+            state: self.state,
+            accepted: Timestamp::from_unix_millis(self.accepted_ms),
+            finished: self.finished_ms.map(Timestamp::from_unix_millis),
+        };
+        let response = ankurah_commons::requests::Response { request_id: id };
+        match &self.failure {
+            Some(f) => {
+                crate::connection::envelope::encode((response, attempt, Failure { code: f.code.clone(), message: f.message.clone() }))
+            }
+            None => crate::connection::envelope::encode((response, attempt)),
+        }
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
         use koinon_commons::jobs::{JobAttempt, JobFailure as Failure};
-        let (attempt, failure): (JobAttempt, Option<Failure>) = crate::connection::envelope::read_answer(received)?;
+        let (attempt, failure) = if received.entry.has::<Failure>()? {
+            let (attempt, failure): (JobAttempt, Failure) = received.answer()?;
+            (attempt, Some(failure))
+        } else {
+            (received.answer::<JobAttempt>()?, None)
+        };
         if (attempt.state == TaskState::Failed) != failure.is_some() || (attempt.state == TaskState::Accepted) != attempt.finished.is_none()
         {
             return Err(crate::connection::envelope::malformed("inconsistent job attempt"));

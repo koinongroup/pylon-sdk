@@ -159,7 +159,7 @@ fn every_store_url_reads_as_its_kind_of_store() {
     let cases = [
         ("postgresql://pylon@localhost/pylon", Database::Postgres("postgresql://pylon@localhost/pylon".to_owned())),
         ("sqlite:/var/lib/pylon/server.sqlite", Database::SqliteFile("/var/lib/pylon/server.sqlite".to_owned())),
-        ("sqlite::memory:", Database::SqliteMemory),
+        ("sqlite::memory:", Database::SqliteTemporary),
     ];
     for (url, database) in cases {
         let mut environment = production();

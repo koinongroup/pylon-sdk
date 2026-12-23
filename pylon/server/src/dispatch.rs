@@ -8,7 +8,7 @@
 //! this server and the station: a station that is not connected is refused the job, and the
 //! caller repeats it once the station is back.
 //!
-//! Released v1 stations keep their limited transport approvals. For v2 the credential acts for
+//! Station-wide approvals apply only to the JSON transport. For v3 the credential acts for
 //! this registry's hosted application, and the server carries that application through each step:
 //! it finds the grant of the device's station for that application, by the station's key and the
 //! application together (`registrations::open_for`), before it checks the grant's placement; it
@@ -21,15 +21,14 @@
 use std::sync::Arc;
 
 use ankurah::{
-    model::Mutable,
     property::{PropertyError, Ref},
-    Context, EntityId, View,
+    Context, EntityId,
 };
 use ankurah_commons::property::Timestamp;
-use koinon_commons::devices::{DeviceView, PrinterView, ScaleView, StationView};
+use koinon_commons::devices::{Device, DeviceView, PrinterView, ScaleView, Station};
 use koinon_pylon_model::{
     jobs::{DeviceTask, DeviceTaskView, PrintJob, PrintJobView, TaskState},
-    registry::{ScopeMember, ScopeMemberView},
+    registry::ScopeMember,
 };
 use koinon_pylon_protocol::{
     rest::{ApiError, ApiErrorCode, PrintRequest, WeighRequest},
@@ -39,7 +38,7 @@ use tracing::{error, warn};
 
 use crate::{
     reach::ScopeGraph,
-    records::{component, get, is_closed, now, query, sha256_hex, stage, StoreError},
+    records::{component, get, is_closed, now, query, sha256_hex, StoreError},
     registry::registrations,
     stations::{ask, AskError, ConnectedStations},
 };
@@ -74,7 +73,7 @@ impl Dispatch {
     /// Prints a document for a credential that acts through `placements`.
     pub async fn print(&self, placements: &[ScopeMember], request: PrintRequest) -> Result<JobReport, ApiError> {
         let reached = self.reach(placements, &request.device).await?;
-        let Some(printer) = component::<PrinterView>(reached.device.entity()).map_err(internal)? else {
+        let Some(printer) = component::<PrinterView>(reached.device.cast()).map_err(internal)? else {
             return Err(failure(ApiErrorCode::Unsupported, "The device is not a printer."));
         };
         let formats = printer.document_formats().map_err(internal)?;
@@ -87,7 +86,7 @@ impl Dispatch {
             Recorded::Sent(report) => return Ok(report),
             Recorded::ToSend { task, connection } => (task, connection),
         };
-        let answer = if connection.alpn() == koinon_pylon_protocol::ALPN_2 {
+        let answer = if connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN {
             use sha2::{Digest, Sha256};
             let asked = koinon_pylon_protocol::Asked::Print(koinon_pylon_protocol::AskedPrint {
                 job: task.to_base64(),
@@ -100,7 +99,7 @@ impl Dispatch {
                 document_len: request.document.len() as u64,
             });
             let signed = self.signed(&reached, &asked)?;
-            crate::stations::ask_v2::<JobReport>(
+            crate::stations::ask_v3::<JobReport>(
                 &connection,
                 &koinon_pylon_protocol::RequestFromRegistry::Job(signed),
                 Some(&request.document),
@@ -146,13 +145,13 @@ impl Dispatch {
     /// Reads a scale for a credential that acts through `placements`.
     pub async fn weigh(&self, placements: &[ScopeMember], request: WeighRequest) -> Result<Weight, ApiError> {
         let reached = self.reach(placements, &request.device).await?;
-        if component::<ScaleView>(reached.device.entity()).map_err(internal)?.is_none() {
+        if component::<ScaleView>(reached.device.cast()).map_err(internal)?.is_none() {
             return Err(failure(ApiErrorCode::Unsupported, "The device is not a scale."));
         }
         let connection = self.connection(&reached)?;
-        let answer = if connection.alpn() == koinon_pylon_protocol::ALPN_2 {
+        let answer = if connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN {
             let signed = self.signed(&reached, &koinon_pylon_protocol::Asked::Weigh { device: reached.device.id() })?;
-            crate::stations::ask_v2::<Weight>(&connection, &koinon_pylon_protocol::RequestFromRegistry::Job(signed), None).await
+            crate::stations::ask_v3::<Weight>(&connection, &koinon_pylon_protocol::RequestFromRegistry::Job(signed), None).await
         } else {
             ask::<Weight>(&connection, &RequestToStation::Weigh { device: reached.device.id().to_base64() }).await
         };
@@ -174,19 +173,19 @@ impl Dispatch {
     async fn reach(&self, placements: &[ScopeMember], device: &str) -> Result<Reached, ApiError> {
         let no_device = || failure(ApiErrorCode::NotFound, "No device you reach has this id.");
         let id = EntityId::from_base64(device).map_err(|_| failure(ApiErrorCode::BadRequest, format!("{device:?} is no device's id.")))?;
-        let device = get::<DeviceView>(&self.context, id).await.map_err(internal)?.ok_or_else(no_device)?;
-        if is_closed(device.entity()).map_err(internal)? {
+        let device = get::<Device>(&self.context, id).await.map_err(internal)?.ok_or_else(no_device)?;
+        if is_closed(device.cast()).map_err(internal)? {
             return Err(no_device());
         }
-        let station = device.station().map_err(internal)?.id();
-        let station = get::<StationView>(&self.context, station).await.map_err(internal)?.ok_or_else(no_device)?;
+        let station = device.station().map_err(internal)?.id().map_err(internal)?;
+        let station = get::<Station>(&self.context, station).await.map_err(internal)?.ok_or_else(no_device)?;
         let key = station.public_key().map_err(internal)?.text();
         let not_signed_in = || failure(ApiErrorCode::NotFound, "The device's station is not signed in to this server.");
         let registration = match registrations::open_for(&self.context, &key, self.registry.principal).await.map_err(internal)? {
             Some(registration) => registration,
             None => {
                 if registrations::was_registered_for(&self.context, station.id(), self.registry.principal).await.map_err(internal)?
-                    || self.connected.connection(&key).is_some_and(|connection| connection.alpn() == koinon_pylon_protocol::ALPN_2)
+                    || self.connected.connection(&key).is_some_and(|connection| connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN)
                 {
                     return Err(not_signed_in());
                 }
@@ -234,7 +233,7 @@ impl Dispatch {
         })?;
         // Check the actual selected connection: a reconnect can change its protocol after
         // reach selected the registration. Neither kind of approval authorizes the other wire.
-        if (connection.alpn() == koinon_pylon_protocol::ALPN_2) != reached.grant.is_some() {
+        if (connection.alpn() == koinon_pylon_protocol::REGISTRY_ALPN) != reached.grant.is_some() {
             return Err(failure(ApiErrorCode::NotAuthorized, "The station's connection does not match its approved registration."));
         }
         Ok(connection)
@@ -248,7 +247,7 @@ impl Dispatch {
         let copies = i64::from(request.copies.get());
         let _recording = self.recording.lock().await;
         if let Some((task, print)) = self.job(&request.job_id, &reached.placement).await.map_err(internal)? {
-            let same = task.device().map_err(internal)?.id() == reached.device.id()
+            let same = task.device().map_err(internal)?.id().map_err(internal)? == reached.device.id()
                 && print.document_format().map_err(internal)? == request.document_format
                 && print.copies().map_err(internal)? == copies
                 && print.document_hash().map_err(internal)? == document_hash;
@@ -276,26 +275,22 @@ impl Dispatch {
             cups_job: None,
         };
         let transaction = self.context.begin();
-        let task = transaction.create(&job).await.map_err(internal)?;
         let print = PrintJob { document_format: request.document_format.clone(), copies, document_hash };
-        stage(&self.context, task.entity(), &print).await.map_err(internal)?;
-        stage(&self.context, task.entity(), &reached.placement).await.map_err(internal)?;
-        stage(&self.context, task.entity(), &koinon_commons::authority::ForApplication { application: self.registry.principal.into() })
-            .await
-            .map_err(internal)?;
+        let application = koinon_commons::authority::ForApplication { application: self.registry.principal.into() };
+        let (task, _, _, _) = transaction.create(&(job, print, reached.placement.clone(), application)).await.map_err(internal)?;
         let id = task.id();
         transaction.commit().await.map_err(internal)?;
         Ok(Recorded::ToSend { task: id, connection })
     }
 
-    /// The job that `job_id` names within `placement`, with its print: under koinon/pylon/1,
+    /// The job that `job_id` names within `placement`, with its print: under koinon/pylon/json/2,
     /// where the server hosts no application and the placement is the whole of a job id's
     /// namespace.
     async fn job(&self, job_id: &str, placement: &ScopeMember) -> Result<Option<(DeviceTaskView, PrintJobView)>, StoreError> {
-        let scope = placement.scope.id().into();
+        let scope = placement.scope.id()?.into();
         let selection = query("job_id = ? AND scope = ? AND application = ?", [job_id.into(), scope, self.registry.principal.into()])?;
-        let mut found: Vec<(DeviceTaskView, PrintJobView, ScopeMemberView, koinon_commons::authority::ForApplicationView)> =
-            self.context.fetch(selection).await?;
+        let mut found =
+            self.context.fetch::<(DeviceTask, PrintJob, ScopeMember, koinon_commons::authority::ForApplication)>(selection).await?;
         Ok(found.pop().map(|(task, print, _, _)| (task, print)))
     }
 

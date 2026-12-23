@@ -8,7 +8,7 @@ use crate::{EnvelopeRefused, InEnvelope, StockSide};
 /// The answer to [`crate::RequestToServer::GetCatalog`]: the stock a person can pick for a
 /// printer, and how to tell from a printer's driver which formats of document it takes as it
 /// stands. A server keeps both so that it can add a stock or recognise a new printer without
-/// any station being updated. Under version 2 each stock and each fingerprint is the Commons'
+/// any station being updated. Under version 3 each stock and each fingerprint is the Commons'
 /// component of its kind, in the registry's order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -21,35 +21,39 @@ pub struct Catalog {
     pub fingerprints: Vec<Fingerprint>,
 }
 
-/// The catalog under version 2, read from the bytes of its frame.
+/// The catalog under version 3, read from the bytes of its frame.
 impl InEnvelope for Catalog {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
-        use ankurah_commons::envelope::EntityRows;
+        use ankurah_commons::requests::Response;
         use koinon_commons::catalog::{Catalog as Shared, PrinterFingerprint};
-        let mut rows = EntityRows::builder();
-        for stock in &self.media {
-            rows.push(Some(ankurah::EntityId::random()), crate::connection::rows::media(&stock.name, stock.width_mm, stock.height_mm)?)
-                .map_err(crate::connection::envelope::malformed)?;
-        }
-        for fingerprint in &self.fingerprints {
-            rows.push(
-                Some(ankurah::EntityId::random()),
-                PrinterFingerprint { driver: fingerprint.driver_text.clone(), document_formats: fingerprint.document_formats.clone() },
-            )
-            .map_err(crate::connection::envelope::malformed)?;
-        }
-        crate::connection::envelope::answer(id, Shared { entries: rows.build() })
+
+        crate::connection::envelope::write_stream(async |writer| {
+            writer.insert_entry_point((Response { request_id: id }, Shared {})).await?;
+            for stock in &self.media {
+                writer.insert(crate::connection::rows::media(&stock.name, stock.width_mm, stock.height_mm)?).await?;
+            }
+            for fingerprint in &self.fingerprints {
+                writer
+                    .insert(PrinterFingerprint {
+                        driver: fingerprint.driver_text.clone(),
+                        document_formats: fingerprint.document_formats.clone(),
+                    })
+                    .await?;
+            }
+            Ok(())
+        })
     }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
         use koinon_commons::{
             catalog::{Catalog as Shared, PrinterFingerprint},
             devices::Media,
         };
-        let catalog: Shared = crate::connection::envelope::read_answer(received)?;
-        let rows = catalog.read(&ankurah_commons::envelope::Limits::default()).map_err(crate::connection::envelope::malformed)?;
+        let catalog: Shared = received.graph_answer()?;
+        catalog.validate(&received.entities).map_err(crate::connection::envelope::malformed)?;
         let mut answer = Self { media: vec![], fingerprints: vec![] };
-        for row in rows.iter() {
-            let (media, fingerprint) = row.get::<(Option<Media>, Option<PrinterFingerprint>)>()?;
+        for row in &received.entities {
+            let media = row.get_opt::<Media>()?;
+            let fingerprint = row.get_opt::<PrinterFingerprint>()?;
             if let Some(media) = media {
                 let stock = crate::connection::rows::stock(media)?;
                 answer.media.push(StockChoice { name: stock.name, width_mm: stock.width_mm, height_mm: stock.height_mm });

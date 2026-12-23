@@ -3,8 +3,8 @@
 //! Commons' identity namespace keys one: an `IdentityBinding` whose subject names the account,
 //! pointing at the `Principal` that acts.
 
-use ankurah::{property::Ref, Context, EntityId, View};
-use ankurah_commons::identity::{IdentityBinding, IdentityBindingView, Principal, PrincipalKind};
+use ankurah::{property::Ref, Context, EntityId};
+use ankurah_commons::identity::{IdentityBinding, Principal, PrincipalKind};
 use tokio::sync::Mutex;
 
 use super::id_token::Verified;
@@ -28,10 +28,10 @@ impl People {
     pub async fn principal(&self, issuer: &str, verified: &Verified) -> Result<EntityId, StoreError> {
         let subject = account(issuer, &verified.subject);
         let _recording = self.recording.lock().await;
-        let bindings: Vec<IdentityBindingView> = self.context.fetch(query("subject = ?", [subject.as_str().into()])?).await?;
+        let bindings = self.context.fetch::<IdentityBinding>(query("subject = ?", [subject.as_str().into()])?).await?;
         for binding in bindings {
-            if !is_closed(binding.entity())? {
-                return Ok(binding.principal()?.id());
+            if !is_closed(binding.cast())? {
+                return Ok(binding.principal()?.id()?);
             }
         }
         let principal = Principal {
@@ -59,7 +59,7 @@ fn account(issuer: &str, subject: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ankurah_commons::identity::PrincipalView;
+    use ankurah_commons::identity::Principal;
 
     fn verified(subject: &str) -> Verified {
         Verified { subject: subject.into(), name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()) }
@@ -74,7 +74,7 @@ mod tests {
         let again = people.principal("https://id.example", &verified("person-1")).await.unwrap();
 
         assert_eq!(first, again);
-        let principal: PrincipalView = context.get(first).await.unwrap();
+        let principal = context.get::<Principal>(first).await.unwrap();
         assert_eq!((principal.display_name().unwrap(), principal.handle().unwrap()), ("Ada Lovelace".into(), "ada@example.com".into()));
     }
 

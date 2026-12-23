@@ -2,14 +2,14 @@ use super::*;
 use crate::{
     reach::ScopeGraph,
     registry::scopes,
-    stations::{ask_v2, authority_events},
+    stations::{ask_v3, authority_events},
 };
 use ankurah::EntityId;
 use ankurah_commons::property::Ulid;
 use koinon_commons::public_key::PublicKey;
 use koinon_pylon_model::registry::ScopeMember;
 use koinon_pylon_protocol::{
-    read_frame_bytes, request_id, write_frame_bytes, InEnvelope, Registered, RegistrationScope, RegistryHello, RequestFromRegistry,
+    read_frame_bytes, write_frame_bytes, InEnvelope, Received, Registered, RegistrationScope, RegistryHello, RequestFromRegistry,
     RequestToRegistry, MAX_REQUEST_TO_REGISTRY_LEN,
 };
 
@@ -22,8 +22,8 @@ fn internal(error: impl std::fmt::Display) -> Refusal {
 }
 fn summary(registration: crate::registry::registrations::Registration) -> Registered {
     Registered {
-        application: registration.application.expect("v2 registration has an application"),
-        grant: registration.grant.expect("v2 registration has a grant"),
+        application: registration.application.expect("v3 registration has an application"),
+        grant: registration.grant.expect("v3 registration has a grant"),
         registered_ms: registration.registered_ms,
     }
 }
@@ -36,14 +36,15 @@ fn encoded<A: InEnvelope>(answer: Result<A, Refusal>, id: Ulid) -> Result<Vec<u8
 }
 
 impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
-    pub(super) async fn answer_v2(&self, station: &StationConnection, mut send: SendStream, mut recv: RecvStream) {
+    pub(super) async fn answer_v3(&self, station: &StationConnection, mut send: SendStream, mut recv: RecvStream) {
         let Ok(Ok(bytes)) = tokio::time::timeout(self.waits.request, read_frame_bytes(&mut recv, MAX_REQUEST_TO_REGISTRY_LEN)).await else {
             return;
         };
-        let Ok(id) = request_id(&bytes) else {
+        let Ok(received) = Received::read(&bytes) else { return };
+        let Ok(id) = received.request_id() else {
             return;
         };
-        let request = match RequestToRegistry::read(&bytes) {
+        let request = match RequestToRegistry::from_envelope(received) {
             Ok(request) => request,
             Err(error) => {
                 if let Ok(reply) = Reply::<Acknowledged>::from_envelope_refusal(error).envelope_with_id(id) {
@@ -69,7 +70,7 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
                     let signed_in = self.sign_in(station, &id_token, &nonce_seed).await?;
                     let mut events = self.node.storage.dump_entity_events(self.registry.principal).await.map_err(internal)?;
                     events.sort_by_key(|event| event.payload.generation());
-                    match ask_v2::<Acknowledged>(&station.connection, &RequestFromRegistry::PushEvents { events }, None)
+                    match ask_v3::<Acknowledged>(&station.connection, &RequestFromRegistry::PushEvents { events }, None)
                         .await
                         .map_err(internal)?
                     {
@@ -86,22 +87,20 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
                         return Err(denied(RefusalCode::NotSignedIn, "Sign in before sending records."));
                     }
                     let _importing = self.importing.lock().await;
-                    let received = events;
-                    let events = self.unseen_events(&received).await.map_err(internal)?;
-                    crate::stations::legacy_values::check(&events).map_err(|error| denied(RefusalCode::BadRequest, error.to_string()))?;
+                    let events = self.unseen_events(&events).await.map_err(internal)?;
+                    crate::stations::media::check(&events).map_err(|error| denied(RefusalCode::BadRequest, error.to_string()))?;
                     let key = PublicKey::from_text(&station.key).map_err(internal)?;
                     authority_events::check(&self.context, &events, key, self.registry.principal)
                         .await
                         .map_err(|error| denied(RefusalCode::NotAuthorized, error.to_string()))?;
                     self.node.import_events(&events).await.map_err(|error| denied(RefusalCode::BadRequest, error.to_string()))?;
-                    self.refresh_legacy(&received).await.map_err(internal)?;
                     Ok(Acknowledged {})
                 }
                 .await;
                 encoded(answer, id)
             }
             RequestToRegistry::Register { station: record, scope, application } => {
-                encoded(self.register_v2(station, &record, scope, application).await, id)
+                encoded(self.register_v3(station, &record, scope, application).await, id)
             }
             RequestToRegistry::GetCatalog => encoded(Ok(self.catalog.clone()), id),
         };
@@ -116,7 +115,7 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
         }
     }
 
-    async fn register_v2(
+    async fn register_v3(
         &self,
         station: &StationConnection,
         record: &str,
@@ -135,9 +134,9 @@ impl<SE: StorageEngine + Send + Sync + 'static> Shared<SE> {
             }
             let repeats = match &scope {
                 RegistrationScope::Listed { id, sub_scope } => {
-                    EntityId::from_base64(sub_scope.as_deref().unwrap_or(id)).ok() == Some(open.placement.scope.id())
+                    EntityId::from_base64(sub_scope.as_deref().unwrap_or(id)).ok() == Some(open.placement.scope.id().map_err(internal)?)
                 }
-                RegistrationScope::First { name } => scopes::scope(&self.context, open.placement.scope.id())
+                RegistrationScope::First { name } => scopes::scope(&self.context, open.placement.scope.id().map_err(internal)?)
                     .await
                     .map_err(internal)?
                     .is_some_and(|scope| scope.name == name.as_str()),

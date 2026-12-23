@@ -1,9 +1,10 @@
-//! The nonces that tie a station's sign-in to the registry it signs in to, and under version 2 to
+//! The nonces that tie a station's sign-in to the registry it signs in to, and under version 3 to
 //! the station that asked for it, the rule by which a registry tells that a sign-in was made for
 //! it, what a registry answers the sign-in with, and where a station asks to be registered.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use iroh_base::PublicKey;
+use koinon_pylon_model::registry::subscope_kind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -13,14 +14,12 @@ use crate::{
     EnvelopeRefused, InEnvelope, Name,
 };
 
-/// What the bytes of version 1's sign-in nonce begin with, so that no hash made of the same key
-/// and seed for another purpose is ever such a nonce. Pylon 0.1.0's servers make it so, with no
-/// zero byte after it and no number of a layout in it, and so it stays.
+/// Domain separator for the JSON station sign-in nonce.
 const STATION_NONCE_LABEL: &[u8] = b"koinon/pylon station sign-in nonce";
 
-/// What the bytes of version 2's nonce, made from a registry's key and a station's, begin with: its
+/// What the bytes of version 3's nonce, made from a registry's key and a station's, begin with: its
 /// ASCII text, which ends with the number of the layout that follows, then a zero byte, so that no
-/// label begins another and the nonce never begins as version 1's does.
+/// label begins another and the nonce never begins as the JSON sign-in nonce does.
 const REGISTRY_NONCE_LABEL: &[u8] = b"koinon/pylon registry sign-in nonce 1\0";
 
 /// What the bytes of the nonce of a sign-in whose registry the provider names begin with, laid out
@@ -28,7 +27,7 @@ const REGISTRY_NONCE_LABEL: &[u8] = b"koinon/pylon registry sign-in nonce 1\0";
 /// key does.
 const PROVIDER_NAMED_NONCE_LABEL: &[u8] = b"koinon/pylon provider-named sign-in nonce 1\0";
 
-/// The nonce a station's authorization request carries under version 1, when a person signs in to
+/// The nonce a station's authorization request carries over JSON when a person signs in to
 /// the server whose key is `server`, which ties the ID token the provider issues to that server
 /// alone. The provider writes the nonce into the token. A server that is handed the token makes the
 /// nonce again from its own key and the `nonce_seed` handed over with it, so a token that a station
@@ -47,9 +46,9 @@ pub fn station_sign_in_nonce(server: &PublicKey, nonce_seed: &str) -> String {
     URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
-/// The nonce a station's authorization request carries under version 2 when it knows the registry
+/// The nonce a station's authorization request carries under version 3 when it knows the registry
 /// before it signs the person in: it ties the ID token to the registry whose key is `registry`,
-/// as version 1's nonce does, and to the station whose key is `station`, which the registry knows
+/// as the JSON sign-in nonce does, and to the station whose key is `station`, which the registry knows
 /// from the connection the token is handed over on. So a token that leaks with its seed, as into a
 /// registry's request log, registers no other station there, and no other registry takes it.
 ///
@@ -83,7 +82,7 @@ pub fn provider_named_sign_in_nonce(station: &PublicKey, nonce_seed: &str) -> St
     URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
-/// The rule by which the registry whose key is `registry` tells, under version 2, that an ID token
+/// The rule by which the registry whose key is `registry` tells, under version 3, that an ID token
 /// handed to it with `nonce_seed` on the connection of the station whose key is `station` was made
 /// for that station's sign-in to it, and to no other registry, so that a registry a person signed
 /// in to cannot act as them at another registry that trusts the same provider and the same
@@ -97,8 +96,8 @@ pub fn provider_named_sign_in_nonce(station: &PublicKey, nonce_seed: &str) -> St
 /// - A token without the claim is taken with the nonce made from this registry's key, the
 ///   station's and the seed ([`registry_sign_in_nonce`]) alone.
 ///
-/// Version 1 keeps its own rule: a token carries the nonce [`station_sign_in_nonce`] makes from
-/// the server's key and the seed, as Pylon 0.1.0's servers take one.
+/// A JSON sign-in token carries the nonce [`station_sign_in_nonce`] makes from
+/// the server's key and the seed.
 pub fn check_sign_in_binding(
     registry: &PublicKey,
     station: &PublicKey,
@@ -131,12 +130,12 @@ pub enum SignInBindingRefused {
     OtherNonce,
 }
 
-/// The answer to a station's sign-in, [`crate::RequestToServer::SignIn`] under version 1 and
-/// [`crate::RequestToRegistry::SignIn`] under version 2: who signed in, and where they may register
-/// the station. Under version 1 the station shows the person the server's name and asks them
+/// The answer to a station's sign-in, [`crate::RequestToServer::SignIn`] over JSON and
+/// [`crate::RequestToRegistry::SignIn`] under version 3: who signed in, and where they may register
+/// the station. With JSON the station shows the person the server's name and asks them
 /// whether to register and update their devices there, in which scope and sub-scope. Under
-/// version 2 it asks them whether to share the devices on the computer with the application they
-/// chose, and lists the places to register the station in under its question. Under version 2 the
+/// version 3 it asks them whether to share the devices on the computer with the application they
+/// chose, and lists the places to register the station in under its question. Under version 3 the
 /// person is the Commons' `SignedInPerson`, and each place the Commons' `Scope` it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInChecked {
@@ -146,95 +145,91 @@ pub struct SignInChecked {
     pub scopes: Vec<ScopeChoice>,
 }
 
-/// The answer to a sign-in under version 2, read from the bytes of its frame.
 impl InEnvelope for SignInChecked {
     fn envelope_with_id(&self, id: ankurah_commons::property::Ulid) -> Result<Vec<u8>, EnvelopeRefused> {
-        use crate::connection::envelope::{answer, entity, malformed};
-        use ankurah::{property::Ref, EntityId};
-        use ankurah_commons::{envelope::EntityRows, graph::DynEdge, scopes::Scope};
+        use crate::connection::envelope::{entity, write_stream};
+        use ankurah_commons::{graph::DynEdge, records::Title, requests::Response, scopes::Scope};
         use koinon_commons::registry::{Registrable, ScopeChoices, SignedInPerson};
-        let mut rows = EntityRows::builder();
+
         let mut nodes = std::collections::BTreeMap::new();
         for scope in &self.scopes {
-            let parent = entity(&scope.id)?;
-            nodes.insert(parent, (scope.name.clone(), scope.whole_scope));
+            nodes.insert(entity(&scope.id)?, (scope.name.clone(), scope.whole_scope));
             for sub in &scope.sub_scopes {
                 nodes.entry(entity(&sub.id)?).or_insert((sub.name.clone(), true));
             }
         }
-        for (id, (title, registrable)) in nodes {
-            rows.push(Some(id), (Scope { title }, registrable.then_some(Registrable {}))).map_err(malformed)?;
-        }
-        let kind = entity("r2kgy3aQrDNO1eu0dM2Y7lTJs8GeQ3kQkCuxar0rZmE")?;
-        for scope in &self.scopes {
-            for sub in &scope.sub_scopes {
-                rows.push(Some(EntityId::random()), DynEdge { from: entity(&sub.id)?, to: entity(&scope.id)?, kind: Ref::new(kind) })
-                    .map_err(malformed)?;
-            }
-        }
-        answer(
-            id,
-            (SignedInPerson { name: self.person.name.clone(), email: self.person.email.clone() }, ScopeChoices { scopes: rows.build() }),
-        )
-    }
-    fn read(received: &[u8]) -> Result<Self, EnvelopeRefused> {
-        use crate::connection::envelope::{entity, malformed, read_answer};
-        use ankurah_commons::{envelope::Limits, graph::DynEdge, scopes::Scope};
-        use koinon_commons::registry::{Registrable, ScopeChoices, SignedInPerson};
-        let (person, choices): (SignedInPerson, ScopeChoices) = read_answer(received)?;
-        let rows = choices.scopes.decode(&Limits::default()).map_err(malformed)?;
-        let mut scopes = std::collections::BTreeMap::new();
-        let mut edges = Vec::new();
-        let kind = entity("r2kgy3aQrDNO1eu0dM2Y7lTJs8GeQ3kQkCuxar0rZmE")?;
-        for row in rows.iter() {
-            let (scope, registrable, edge) = row.get::<(Option<Scope>, Option<Registrable>, Option<DynEdge>)>()?;
-            match (scope, edge) {
-                (Some(scope), None) => {
-                    let id = row.entity_id().ok_or_else(|| malformed("scope row lacks an id"))?;
-                    if scopes
-                        .insert(
-                            id,
-                            ScopeChoice { id: id.to_base64(), name: scope.title, whole_scope: registrable.is_some(), sub_scopes: vec![] },
-                        )
-                        .is_some()
-                    {
-                        return Err(malformed("repeated scope"));
-                    }
+        let kind = subscope_kind();
+        write_stream(async |writer| {
+            writer
+                .insert_entry_point((
+                    Response { request_id: id },
+                    SignedInPerson { name: self.person.name.clone(), email: self.person.email.clone() },
+                    ScopeChoices {},
+                ))
+                .await?;
+            for (id, (title, registrable)) in nodes {
+                if registrable {
+                    writer.insert((id, (Scope {}, Title { title }, Registrable {}))).await?;
+                } else {
+                    writer.insert((id, (Scope {}, Title { title }))).await?;
                 }
-                (None, Some(edge)) if edge.kind.id() == kind && registrable.is_none() => edges.push(edge),
-                _ => return Err(malformed("invalid scope row")),
+            }
+            for parent in &self.scopes {
+                for child in &parent.sub_scopes {
+                    writer.insert(DynEdge { from: entity(&child.id)?, to: entity(&parent.id)?, kind: kind.into() }).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+    fn from_envelope(received: crate::Received<'_>) -> Result<Self, EnvelopeRefused> {
+        use crate::connection::envelope::malformed;
+        use ankurah_commons::{graph::DynEdge, records::Title, scopes::Scope};
+        use koinon_commons::registry::{Registrable, ScopeChoices, SignedInPerson};
+        let (person, _): (SignedInPerson, ScopeChoices) = received.graph_answer()?;
+        let graph = received.entry.graph();
+        let kind = subscope_kind();
+        let mut scopes = std::collections::BTreeMap::new();
+        let mut children = std::collections::HashMap::new();
+        let mut parents = std::collections::HashMap::new();
+        for entity in &received.entities {
+            let registrable = entity.has::<Registrable>()?;
+            match (entity.get_opt::<Scope>()?, entity.get_opt::<DynEdge>()?) {
+                (Some(_), None) => {
+                    let title = entity.get::<Title>()?;
+                    let id = entity.entity_id().ok_or_else(|| malformed("scope lacks an id"))?;
+                    scopes.insert(id, ScopeChoice { id: id.to_base64(), name: title.title, whole_scope: registrable, sub_scopes: vec![] });
+                }
+                (None, Some(edge)) if edge.kind.id()? == kind && !registrable => {
+                    let siblings = children.entry(edge.to).or_insert_with(std::collections::HashSet::new);
+                    if !siblings.insert(edge.from) {
+                        return Err(malformed("repeated scope edge"));
+                    }
+                    *parents.entry(edge.from).or_insert(0usize) += 1;
+                }
+                _ => return Err(malformed("invalid scope entity")),
             }
         }
-        for edge in &edges {
-            let child = scopes.get(&edge.from).ok_or_else(|| malformed("scope edge has no child"))?;
-            let listed = ListedSubScope { id: child.id.clone(), name: child.name.clone() };
-            scopes.get_mut(&edge.to).ok_or_else(|| malformed("scope edge has no parent"))?.sub_scopes.push(listed);
+        // Visit each parent before its children. A shared scope is ready once
+        // every incoming parent relationship has been processed.
+        let mut ready: Vec<_> = scopes.keys().filter(|id| !parents.contains_key(*id)).copied().collect();
+        let mut visited = 0;
+        while let Some(id) = ready.pop() {
+            visited += 1;
+            let Some(child_ids) = children.remove(&id) else { continue };
+            let parent = scopes.get_mut(&id).ok_or_else(|| malformed("scope edge has no parent"))?;
+            for child_id in child_ids {
+                let (_, child) = graph.resolve(&ankurah::Ref::<Scope>::new(child_id))?.get::<(Scope, Title)>()?;
+                parent.sub_scopes.push(ListedSubScope { id: child_id.to_base64(), name: child.title });
+                let remaining = parents.get_mut(&child_id).ok_or_else(|| malformed("scope edge has no child"))?;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ready.push(child_id);
+                }
+            }
         }
-        // Scope graphs can have several parents, but never a cycle.
-        fn visit(
-            node: ankurah::EntityId,
-            edges: &[DynEdge],
-            visiting: &mut std::collections::HashSet<ankurah::EntityId>,
-            done: &mut std::collections::HashSet<ankurah::EntityId>,
-        ) -> bool {
-            if done.contains(&node) {
-                return true;
-            }
-            if !visiting.insert(node) {
-                return false;
-            }
-            if edges.iter().filter(|e| e.from == node).any(|e| !visit(e.to, edges, visiting, done)) {
-                return false;
-            }
-            visiting.remove(&node);
-            done.insert(node);
-            true
-        }
-        let mut done = std::collections::HashSet::new();
-        for id in scopes.keys() {
-            if !visit(*id, &edges, &mut std::collections::HashSet::new(), &mut done) {
-                return Err(malformed("scope graph contains a cycle"));
-            }
+        if visited != scopes.len() || !children.is_empty() {
+            return Err(malformed("scope graph contains a cycle or a missing parent"));
         }
         let mut scopes: Vec<_> = scopes.into_values().collect();
         scopes.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));

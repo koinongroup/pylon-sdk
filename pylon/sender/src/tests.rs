@@ -146,7 +146,7 @@ async fn refuses_unrelated_pairing_and_does_not_save_it() {
     });
     assert!(matches!(sender.pair(&invitation.text()).await, Err(Error::OutcomeUnknown(_))));
     assert_eq!(sender.stations().count(), 0);
-    assert!(!dir.path().join("sender/stations.json").exists());
+    assert!(!dir.path().join("sender/stations-v2.json").exists());
     sender.close().await;
     serving.await.unwrap();
 }
@@ -191,6 +191,19 @@ async fn refusal_is_distinct_from_a_lost_or_uncorrelated_reply() {
     }
 }
 
+#[tokio::test]
+async fn a_fresh_sender_ignores_obsolete_records_and_pairings() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("sender");
+    state::private_directory(&home).unwrap();
+    std::fs::write(home.join("stations.json"), b"obsolete pairings").unwrap();
+    std::fs::write(home.join("records"), b"obsolete store").unwrap();
+    let endpoint = peer().await;
+    let sender = Sender::with_options(&home, "Test application", local_options(&endpoint)).await.unwrap();
+    assert_eq!(sender.stations().count(), 0);
+    sender.close().await;
+}
+
 #[test]
 fn malformed_saved_state_never_gets_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,7 +213,7 @@ fn malformed_saved_state_never_gets_replaced() {
     std::fs::write(&path, b"corrupt").unwrap();
     assert!(state::load_key(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
-    let stations = dir.path().join("stations.json");
+    let stations = dir.path().join("stations-v2.json");
     std::fs::write(&stations, b"corrupt").unwrap();
     assert!(state::load_stations(&stations).is_err());
 }

@@ -33,17 +33,10 @@ pub struct ListedSubScope {
 
 /// A station that serves the scope, with the devices it offers. A registry lists a station once in
 /// each scope the credential reaches, however many of its applications the station shares with.
-///
-/// A registry of Pylon 0.1.0 lists neither the station's key nor its applications, and its
-/// listing reads as one with both left out, so that a client of this version reads it whole: it
-/// shows the station and its devices, takes jobs for them through the registry, and offers
-/// nothing that needs the key, such as dialing it on
-/// the direct path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListedStation {
     pub id: String,
-    /// The station's key, in the text [`crate::public_key_text`] writes: what a party dials on the direct path. None from a
-    /// registry of Pylon 0.1.0, which does not list it.
+    /// The key a caller can use to dial this station directly, if advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub name: String,
@@ -52,8 +45,7 @@ pub struct ListedStation {
     pub connected: bool,
     /// The applications of this registry the station shares its devices with that the credential
     /// may see, by their keys: those whose callers' jobs it takes,
-    /// each listed once. None from a registry that hosts no application, as Pylon 0.1.0's does,
-    /// which passes the jobs of its callers on as its own.
+    /// each listed once. None when the registry hosts no applications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_with: Option<Vec<ApplicationKey>>,
     pub devices: Vec<ListedDevice>,
@@ -200,27 +192,18 @@ mod tests {
         }
     }
 
-    /// What a registry of Pylon 0.1.0 answered at the scope listing, as recorded from the released
-    /// server (tag `pylon-v0.1.0`) for a station with one printer.
-    const RELEASED: &str = include_str!("scope-listing-from-pylon-0.1.0.json");
-
-    // A client must still read what released registries answer, though they list no station key
-    // and no application, and keep the devices they do list.
     #[test]
-    fn a_listing_from_a_registry_of_pylon_0_1_0_reads_with_no_key_and_no_applications() {
-        let listing: ScopeListing = serde_json::from_str(RELEASED).unwrap();
-
-        let station = &listing.scopes[0].stations[0];
-        assert_eq!((station.name.as_str(), station.connected), ("Pack bench 3", true));
-        assert_eq!((&station.key, &station.shares_with), (&None, &None));
-        let printer = &station.devices[0];
-        assert_eq!((printer.name.as_str(), printer.kind), ("Labels", DeviceKind::Printer));
-        assert_eq!(printer.media.as_ref().map(|stock| stock.name.as_str()), Some("4x6"));
-        assert_eq!(
-            serde_json::to_value(&listing).unwrap(),
-            serde_json::from_str::<Value>(RELEASED).unwrap(),
-            "and writes it back as it was"
-        );
+    fn the_registry_fixture_lists_a_printer_with_stock() {
+        let exchange = include_str!("exchanges.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|entry| entry["method"] == "GET" && entry["path"] == "/api/scopes")
+            .unwrap();
+        let listing: ScopeListing = serde_json::from_value(exchange["answer"].clone()).unwrap();
+        let station = listing.scopes.iter().flat_map(|scope| &scope.stations).next().unwrap();
+        assert!(station.connected);
+        let printer = station.devices.iter().find(|device| device.kind == DeviceKind::Printer).unwrap();
+        assert_eq!(printer.media.as_ref().unwrap().name, "4x6");
     }
 
     #[test]

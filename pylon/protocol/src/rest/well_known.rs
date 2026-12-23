@@ -23,17 +23,16 @@ pub const MAX_WELL_KNOWN_LEN: usize = 64 * 1024;
 /// The document is also where a registry vouches, over HTTPS, for what a person is asked to trust
 /// when they share a station's devices with one of its applications: the application's name, key
 /// and address, which the application's key signed, in `applications`, and the login it signs in
-/// with, in `station_sign_in`. A station of Pylon 0.1.0 reads the same document and passes over
-/// `applications`, which it does not know. No member of the document is named `registry`, now or
+/// with, in `station_sign_in`. No member of the document is named `registry`, now or
 /// in a later version: the name is reserved for the pointer an application's address may serve
 /// instead ([`crate::discovery::AddressDocument::POINTER_MEMBER`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WellKnown {
-    /// Highest station event-history revision this registry can import. Absence means
-    /// released revision 1; revision 2 includes shared identity and metre-based media.
+    /// Event format accepted by this registry. Stations require an exact match
+    /// with [`crate::STATION_EVENT_VERSION`] before sign-in or synchronization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station_event_version: Option<u32>,
-    /// The registry's application principal. Absent in released version 1 documents.
+    /// The registry's application principal, when advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<ankurah::EntityId>,
 
@@ -41,8 +40,7 @@ pub struct WellKnown {
     pub name: String,
     /// The registry's key, in the text [`crate::public_key_text`] writes: the key a station dials
     /// the endpoint under, and makes the nonce of a sign-in to the registry from
-    /// ([`crate::station_sign_in_nonce`] under version 1, [`crate::registry_sign_in_nonce`] under
-    /// version 2).
+    /// ([`crate::station_sign_in_nonce`] for JSON, [`crate::registry_sign_in_nonce`] for Streams).
     pub endpoint_id: String,
     /// Where the registry's endpoint takes connections directly: each an IP address and a UDP
     /// port, such as `203.0.113.5:4433` or `[2001:db8::5]:4433`.
@@ -59,13 +57,13 @@ pub struct WellKnown {
     /// ([`super::HostedApplication::check`]). An application's address that names this registry
     /// names one of them by its key, the endorsement's signer, and a registry that serves at an
     /// application's address lists that application at that address. Absent from the document of
-    /// a registry that hosts none, as Pylon 0.1.0's server's is.
+    /// a registry that hosts none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<SignedStatement>,
 }
 
 /// How the native client receives the browser's authorization response. A missing mode
-/// preserves the callback used by released stations. Loopback requires a provider client
+/// selects the custom URL scheme. Loopback requires a provider client
 /// registered for desktop loopback redirects, and a station that supports this mode.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,33 +214,5 @@ mod tests {
         let mut document = document_json("e");
         document["relay_url"] = Value::Null;
         assert_eq!(serde_json::from_value::<WellKnown>(document).unwrap().relay_url, None);
-    }
-
-    /// The document as Pylon 0.1.0 declared it (tag `pylon-v0.1.0`), which released stations read.
-    #[derive(Debug, Deserialize)]
-    #[expect(dead_code, reason = "read for whether it reads, as a released station reads it")]
-    struct ReleasedWellKnown {
-        name: String,
-        endpoint_id: String,
-        addresses: Vec<String>,
-        relay_url: Option<String>,
-        station_sign_in: ReleasedStationSignIn,
-    }
-
-    #[derive(Debug, Deserialize)]
-    #[expect(dead_code, reason = "read for whether it reads, as a released station reads it")]
-    struct ReleasedStationSignIn {
-        issuer: String,
-        client_id: String,
-        oidc_scopes: Vec<String>,
-    }
-
-    // A registry that lists applications must still be one a Pylon 0.1.0 station can sign in to.
-    #[test]
-    fn a_station_of_pylon_0_1_0_reads_a_document_that_lists_applications() {
-        let mut hosting = document_json("e");
-        hosting["applications"] = json!([serde_json::to_value(hosted()).unwrap()]);
-        let read: ReleasedWellKnown = serde_json::from_value(hosting).unwrap();
-        assert_eq!(read.station_sign_in.client_id, "app_stations");
     }
 }

@@ -1,0 +1,7 @@
+{"request":{"op":"hello"},"reply":{"answer":{"signed_in":false,"server_name":"Test registration server"}}}
+{"request":{"op":"register","station":"o0a0ZGfX8na0qsde9vkrPqGDuveOrVY4suLUA4WM1IQ","scope":{"listed":{"id":"BQQI38nDa33bArbYO7f7yG4Pzxdsn59W_tMtYwKGWpc","sub_scope":null}}},"reply":{"refusal":{"code":"not_signed_in","message":"Sign in on this station before registering it."}}}
+{"request":{"op":"sign_in","id_token":"test-id-token","nonce_seed":"test-nonce"},"reply":{"answer":{"person":{"name":"Ada Lovelace","email":"ada@example.com"},"scopes":[{"id":"BQQI38nDa33bArbYO7f7yG4Pzxdsn59W_tMtYwKGWpc","name":"Acme","whole_scope":true,"sub_scopes":[{"id":"JFAz59srTQR1NEM1bBO4jCW7U0OmDgmyu9YL0AEt1gI","name":"East"}]}]}}}
+{"request":{"op":"register","station":"o0a0ZGfX8na0qsde9vkrPqGDuveOrVY4suLUA4WM1IQ","scope":{"listed":{"id":"BQQI38nDa33bArbYO7f7yG4Pzxdsn59W_tMtYwKGWpc","sub_scope":null}}},"reply":{"answer":{}}}
+{"request":{"op":"hello"},"reply":{"answer":{"signed_in":true,"server_name":"Test registration server"}}}
+{"request":{"op":"get_catalog"},"reply":{"answer":{"media":[],"fingerprints":[]}}}
+{"request":{"op":"sign_out"},"reply":{"answer":{}}}

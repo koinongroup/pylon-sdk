@@ -1,7 +1,7 @@
 use crate::{json_forms::base64_bytes, EnvelopeRefused};
-use ankurah_commons::envelope::Envelope;
+use koinon_commons::requests::Entry;
 use serde::{Deserialize, Serialize};
-/// An envelope in a JSON document. Signatures remain in the top-level envelope, over its exact body.
+/// A complete signed Ankurah Stream, carried as base64 in a JSON document.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedStatement {
@@ -14,10 +14,11 @@ impl std::fmt::Debug for SignedStatement {
     }
 }
 impl SignedStatement {
-    pub fn envelope(&self) -> Result<Envelope, EnvelopeRefused> {
-        crate::connection::envelope::decode(&self.content)
-    }
-    pub fn of(envelope: &Envelope) -> Self {
-        Self { content: envelope.bytes().to_vec() }
+    pub fn envelope(&self) -> Result<Entry, EnvelopeRefused> {
+        let received = crate::Received::read(&self.content)?;
+        if !received.entities.is_empty() {
+            return Err(EnvelopeRefused::Contradictory);
+        }
+        Ok(received.entry)
     }
 }

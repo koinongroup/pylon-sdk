@@ -1,21 +1,14 @@
-//! Stations' registrations on this server. A registration is one entity that carries the
-//! model's `LegacyNodeGrant` for the station's key, its `StationAssignment` naming the station's record,
-//! and the `ScopeMember` where the station serves, with `Created` naming the person who registered
-//! it. The three are written together when a person registers the station, and closed together
-//! when it signs out, so that a station's devices are offered only under the key that registered
-//! them: a person who registers their own station under another station's id gains nothing,
-//! because that record holds another key.
+//! A registration links a station to a scope and the person who registered it.
+//! Station-wide registrations name a key. Application registrations name a station-issued grant.
 
-use koinon_pylon_model::migration::{LegacyNodeGrant, LegacyNodeGrantView};
-
-use ankurah::{model::Mutable, property::Ref, transaction::Transaction, Context, EntityId, View};
+use ankurah::{property::Ref, transaction::Transaction, Context, EntityId, View};
 use ankurah_commons::records::{Closed, Created, CreatedView};
-use koinon_commons::devices::StationView;
-use koinon_pylon_model::registry::{ScopeMember, ScopeMemberView, StationAssignment, StationAssignmentView};
+use koinon_commons::devices::{Station, StationView};
+use koinon_pylon_model::registry::{NodeGrant, NodeGrantView, ScopeMember, ScopeMemberView, StationAssignment, StationAssignmentView};
 use koinon_pylon_protocol::Name;
 
 use super::scopes;
-use crate::records::{close, get, is_closed, now, query, stage, StoreError};
+use crate::records::{close, get, is_closed, now, query, StoreError};
 
 /// An open registration of a station.
 #[derive(Debug, Clone)]
@@ -33,35 +26,37 @@ pub(crate) struct Registration {
     pub registered_ms: i64,
 }
 
-/// The open registration of the station whose key's text is `key`, under koinon/pylon/1. A key
+/// The open registration of the station whose key's text is `key`, under koinon/pylon/json/2. A key
 /// has at most one, since the server registers a key only while it has none.
 pub(crate) async fn open_for_key(context: &Context, key: &str) -> Result<Option<Registration>, StoreError> {
-    Ok(open(context.fetch(query("public_key = ?", [key.into()])?).await?)?.into_iter().next())
+    Ok(open(context.fetch::<(NodeGrant, StationAssignment, ScopeMember)>(query("public_key = ?", [key.into()])?).await?)?
+        .into_iter()
+        .next())
 }
 
 /// The open registrations of stations that serve the scope `scope`, or any of its sub-scopes.
 pub(crate) async fn open_in_scope(context: &Context, scope: EntityId) -> Result<Vec<Registration>, StoreError> {
     let graph = crate::reach::ScopeGraph::load(context).await?;
-    Ok(open(context.fetch("true").await?)?
+    Ok(open(context.fetch::<(NodeGrant, StationAssignment, ScopeMember)>("true").await?)?
         .into_iter()
-        .filter(|registration| graph.contains(scope, registration.placement.scope.id()))
+        .filter(|registration| registration.placement.scope.id().is_ok_and(|id| graph.contains(scope, id)))
         .collect())
 }
 
 /// Of the registrations `found`, those that are open. The server writes a grant's `Created` in
 /// the transaction that writes the grant, so a grant without one does not read as a
 /// registration, rather than reading as one that no one made.
-fn open(found: Vec<(LegacyNodeGrantView, StationAssignmentView, ScopeMemberView)>) -> Result<Vec<Registration>, StoreError> {
+fn open(found: Vec<(NodeGrantView, StationAssignmentView, ScopeMemberView)>) -> Result<Vec<Registration>, StoreError> {
     let mut registrations = Vec::with_capacity(found.len());
     for (grant, assignment, placement) in found {
-        if !is_closed(grant.entity())? {
-            let created: CreatedView = grant.entity().cast()?;
+        if !is_closed(grant.cast())? {
+            let created: CreatedView = grant.cast()?;
             registrations.push(Registration {
                 id: grant.id(),
                 key: grant.public_key()?,
-                station: assignment.station()?.id(),
+                station: assignment.station()?.id()?,
                 placement: placement.to_model()?,
-                registered_by: created.by()?.id(),
+                registered_by: created.by()?.id()?,
                 application: None,
                 grant: None,
                 registered_ms: created.created()?.unix_millis(),
@@ -81,7 +76,7 @@ pub(crate) async fn register(
     person: EntityId,
 ) -> Result<Registration, StoreError> {
     let transaction = context.begin();
-    let registration = register_in(context, &transaction, key, station, placement, person).await?;
+    let registration = register_in(&transaction, key, station, placement, person).await?;
     transaction.commit().await?;
     Ok(registration)
 }
@@ -98,27 +93,31 @@ pub(crate) async fn register_in_first_scope(
     person: EntityId,
 ) -> Result<Registration, StoreError> {
     let transaction = context.begin();
-    let scope = scopes::make_scope_in(context, &transaction, name, person).await?;
+    let scope = scopes::make_scope_in(&transaction, name, person).await?;
     let placement = ScopeMember { scope: Ref::new(scope.id) };
-    let registration = register_in(context, &transaction, key, station, placement, person).await?;
+    let registration = register_in(&transaction, key, station, placement, person).await?;
     transaction.commit().await?;
     Ok(registration)
 }
 
-/// Writes, in `transaction`, which `context` began, the registration [`register`] writes: none
+/// Writes, in `transaction`, the registration [`register`] writes: none
 /// of it is written until the transaction commits.
 async fn register_in(
-    context: &Context,
     transaction: &Transaction,
     key: &str,
     station: EntityId,
     placement: ScopeMember,
     person: EntityId,
 ) -> Result<Registration, StoreError> {
-    let grant = transaction.create(&LegacyNodeGrant { public_key: key.to_owned() }).await?;
-    stage(context, grant.entity(), &StationAssignment { station: Ref::new(station) }).await?;
-    stage(context, grant.entity(), &placement).await?;
-    stage(context, grant.entity(), &Created { created: now(), by: Ref::new(person) }).await?;
+    let registered = now();
+    let (grant, _, _, _) = transaction
+        .create(&(
+            NodeGrant { public_key: key.to_owned() },
+            StationAssignment { station: Ref::new(station) },
+            placement.clone(),
+            Created { created: registered, by: Ref::new(person) },
+        ))
+        .await?;
     Ok(Registration {
         id: grant.id(),
         key: key.to_owned(),
@@ -127,7 +126,7 @@ async fn register_in(
         registered_by: person,
         application: None,
         grant: None,
-        registered_ms: now().unix_millis(),
+        registered_ms: registered.unix_millis(),
     })
 }
 
@@ -136,7 +135,7 @@ async fn register_in(
 pub(crate) async fn sign_out(context: &Context, id: EntityId) -> Result<(), StoreError> {
     let transaction = context.begin();
     let signed_out = Closed { closed: Some(now()), by: None, outcome: Some("signed_out".into()), reason: None };
-    close::<LegacyNodeGrant>(context, &transaction, id, &signed_out).await?;
+    close::<NodeGrant>(&transaction, id, signed_out).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -144,7 +143,7 @@ pub(crate) async fn sign_out(context: &Context, id: EntityId) -> Result<(), Stor
 /// The station that serves under `registration`: its record, when the server holds it and the
 /// station [`serves_under`] the registration.
 pub(crate) async fn serving_station(context: &Context, registration: &Registration) -> Result<Option<StationView>, StoreError> {
-    match get::<StationView>(context, registration.station).await? {
+    match get::<Station>(context, registration.station).await? {
         Some(station) if serves_under(&station, registration)? => Ok(Some(station)),
         _ => Ok(None),
     }
@@ -154,36 +153,36 @@ pub(crate) async fn serving_station(context: &Context, registration: &Registrati
 /// one the registration names, it holds the key that registered it, and the station has not
 /// retired it. Only a station that serves is listed, and only its devices take work.
 pub(crate) fn serves_under(station: &StationView, registration: &Registration) -> Result<bool, StoreError> {
-    Ok(station.id() == registration.station && station.public_key()?.text() == registration.key && !is_closed(station.entity())?)
+    Ok(station.id() == registration.station && station.public_key()?.text() == registration.key && !is_closed(station.cast())?)
 }
 
 /// Current registrations point to a station-authored root Grant. Legacy transport approvals
 /// are read only through `open_for_key` and never satisfy this path.
 pub(crate) async fn open_for(context: &Context, key: &str, application: EntityId) -> Result<Option<Registration>, StoreError> {
-    use koinon_commons::{authority::ForApplicationView, registry::RegistrationView};
-    let rows: Vec<(RegistrationView, StationAssignmentView, ScopeMemberView, ForApplicationView)> = context.fetch("true").await?;
+    use koinon_commons::{authority::ForApplication, registry::Registration as SharedRegistration};
+    let rows = context.fetch::<(SharedRegistration, StationAssignment, ScopeMember, ForApplication)>("true").await?;
     for (registration, station, scope, for_application) in rows {
-        if for_application.application()?.id() != application || is_closed(registration.entity())? {
+        if for_application.application()?.id()? != application || is_closed(registration.cast())? {
             continue;
         }
-        let station_id = station.station()?.id();
-        let Some(held) = get::<StationView>(context, station_id).await? else {
+        let station_id = station.station()?.id()?;
+        let Some(held) = get::<Station>(context, station_id).await? else {
             continue;
         };
-        if held.public_key()?.text() != key || is_closed(held.entity())? {
+        if held.public_key()?.text() != key || is_closed(held.cast())? {
             continue;
         }
-        let grant = registration.grant()?.id();
+        let grant = registration.grant()?.id()?;
         if !valid_root(context, grant, key, station_id, application).await? {
             continue;
         }
-        let created: CreatedView = registration.entity().cast()?;
+        let created: CreatedView = registration.cast()?;
         return Ok(Some(Registration {
             id: registration.id(),
             key: key.into(),
             station: station_id,
             placement: scope.to_model()?,
-            registered_by: created.by()?.id(),
+            registered_by: created.by()?.id()?,
             application: Some(application),
             grant: Some(grant),
             registered_ms: registration.registered()?.unix_millis(),
@@ -193,32 +192,32 @@ pub(crate) async fn open_for(context: &Context, key: &str, application: EntityId
 }
 
 async fn valid_root(context: &Context, id: EntityId, key: &str, station: EntityId, application: EntityId) -> Result<bool, StoreError> {
-    use ankurah_commons::{authority::GrantView, identity::KeyOwnershipView, property::Identity, records::ExpiryView};
-    let Some(grant) = get::<GrantView>(context, id).await? else {
+    use ankurah_commons::{authority::Grant, identity::KeyOwnership, property::Identity, records::ExpiryView};
+    let Some(grant) = get::<Grant>(context, id).await? else {
         return Ok(false);
     };
-    if is_closed(grant.entity())?
-        || grant.grantor()?.id() != station
-        || grant.grantee()?.id() != application
+    if is_closed(grant.cast())?
+        || grant.grantor()?.id()? != station
+        || grant.grantee()?.id()? != application
         || grant.parent()?.is_some()
         || !grant.targets()?.0.contains(&station)
     {
         return Ok(false);
     }
-    let Some(owner) = get::<KeyOwnershipView>(context, station).await? else {
+    let Some(owner) = get::<KeyOwnership>(context, station).await? else {
         return Ok(false);
     };
-    let Some(grant_owner) = get::<KeyOwnershipView>(context, id).await? else {
+    let Some(grant_owner) = get::<KeyOwnership>(context, id).await? else {
         return Ok(false);
     };
     let Ok(key) = koinon_commons::public_key::PublicKey::from_text(key) else {
         return Ok(false);
     };
     let identity = Identity::Ed25519(*key.as_bytes());
-    if owner.key()? != identity || grant_owner.key()? != identity || is_closed(owner.entity())? {
+    if owner.key()? != identity || grant_owner.key()? != identity || is_closed(owner.cast())? {
         return Ok(false);
     }
-    if let Some(expiry) = crate::records::component::<ExpiryView>(grant.entity())? {
+    if let Some(expiry) = crate::records::component::<ExpiryView>(grant.cast())? {
         if expiry.expires()?.unix_millis() <= now().unix_millis() {
             return Ok(false);
         }
@@ -227,9 +226,9 @@ async fn valid_root(context: &Context, id: EntityId, key: &str, station: EntityI
 }
 
 async fn root_for(context: &Context, key: &str, station: EntityId, application: EntityId) -> Result<EntityId, StoreError> {
-    use ankurah_commons::authority::GrantView;
+    use ankurah_commons::authority::Grant;
     let mut roots = Vec::new();
-    for grant in context.fetch::<GrantView>("true").await? {
+    for grant in context.fetch::<Grant>("true").await? {
         if valid_root(context, grant.id(), key, station, application).await? {
             roots.push(grant.id());
         }
@@ -256,7 +255,7 @@ pub(crate) async fn register_for(
     }
     let root = root_for(context, key, station, application).await?;
     let transaction = context.begin();
-    let registration = register_for_in(context, &transaction, key, station, application, root, placement, person).await?;
+    let registration = register_for_in(&transaction, key, station, application, root, placement, person).await?;
     transaction.commit().await?;
     Ok(registration)
 }
@@ -271,16 +270,14 @@ pub(crate) async fn register_first_for(
 ) -> Result<Registration, StoreError> {
     let root = root_for(context, key, station, application).await?;
     let transaction = context.begin();
-    let scope = scopes::make_scope_in(context, &transaction, name, person).await?;
+    let scope = scopes::make_scope_in(&transaction, name, person).await?;
     let registration =
-        register_for_in(context, &transaction, key, station, application, root, ScopeMember { scope: scope.id.into() }, person).await?;
+        register_for_in(&transaction, key, station, application, root, ScopeMember { scope: scope.id.into() }, person).await?;
     transaction.commit().await?;
     Ok(registration)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn register_for_in(
-    context: &Context,
     transaction: &Transaction,
     key: &str,
     station: EntityId,
@@ -291,11 +288,15 @@ async fn register_for_in(
 ) -> Result<Registration, StoreError> {
     use koinon_commons::{authority::ForApplication, registry::Registration as SharedRegistration};
     let registered = now();
-    let record = transaction.create(&SharedRegistration { grant: grant.into(), registered }).await?;
-    stage(context, record.entity(), &StationAssignment { station: station.into() }).await?;
-    stage(context, record.entity(), &placement).await?;
-    stage(context, record.entity(), &ForApplication { application: application.into() }).await?;
-    stage(context, record.entity(), &Created { created: registered, by: person.into() }).await?;
+    let (record, _, _, _, _) = transaction
+        .create(&(
+            SharedRegistration { grant: grant.into(), registered },
+            StationAssignment { station: station.into() },
+            placement.clone(),
+            ForApplication { application: application.into() },
+            Created { created: registered, by: person.into() },
+        ))
+        .await?;
     Ok(Registration {
         id: record.id(),
         key: key.into(),
@@ -309,21 +310,21 @@ async fn register_for_in(
 }
 
 pub(crate) async fn open_in_scope_for(context: &Context, scope: EntityId, application: EntityId) -> Result<Vec<Registration>, StoreError> {
-    use koinon_commons::{authority::ForApplicationView, registry::RegistrationView};
+    use koinon_commons::{authority::ForApplication, registry::Registration as SharedRegistration};
     let graph = crate::reach::ScopeGraph::load(context).await?;
-    let rows: Vec<(RegistrationView, StationAssignmentView, ForApplicationView)> = context.fetch("true").await?;
+    let rows = context.fetch::<(SharedRegistration, StationAssignment, ForApplication)>("true").await?;
     let mut upgraded = std::collections::BTreeSet::new();
     let mut current = Vec::new();
     for (_, station, for_application) in rows {
-        if for_application.application()?.id() != application {
+        if for_application.application()?.id()? != application {
             continue;
         }
-        upgraded.insert(station.station()?.id());
-        let Some(station) = get::<StationView>(context, station.station()?.id()).await? else {
+        upgraded.insert(station.station()?.id()?);
+        let Some(station) = get::<Station>(context, station.station()?.id()?).await? else {
             continue;
         };
         if let Some(registration) = open_for(context, &station.public_key()?.text(), application).await? {
-            if graph.contains(scope, registration.placement.scope.id())
+            if graph.contains(scope, registration.placement.scope.id()?)
                 && !current.iter().any(|held: &Registration| held.id == registration.id)
             {
                 current.push(registration);
@@ -338,12 +339,12 @@ pub(crate) async fn open_in_scope_for(context: &Context, scope: EntityId, applic
     Ok(current)
 }
 
-/// A historical v2 association prevents legacy approval from reviving withdrawn authority.
+/// An earlier application grant prevents legacy approval from reviving withdrawn authority.
 pub(crate) async fn was_registered_for(context: &Context, station: EntityId, application: EntityId) -> Result<bool, StoreError> {
-    use koinon_commons::{authority::ForApplicationView, registry::RegistrationView};
-    let rows: Vec<(RegistrationView, StationAssignmentView, ForApplicationView)> = context.fetch("true").await?;
+    use koinon_commons::{authority::ForApplication, registry::Registration as SharedRegistration};
+    let rows = context.fetch::<(SharedRegistration, StationAssignment, ForApplication)>("true").await?;
     for (_, assignment, for_application) in rows {
-        if assignment.station()?.id() == station && for_application.application()?.id() == application {
+        if assignment.station()?.id()? == station && for_application.application()?.id()? == application {
             return Ok(true);
         }
     }
@@ -377,7 +378,7 @@ mod tests {
             .unwrap()
             .expect("the key's registration is open");
         assert_eq!(
-            (found.id, found.key.as_str(), found.station, found.placement.scope.id(), found.registered_by),
+            (found.id, found.key.as_str(), found.station, found.placement.scope.id().unwrap(), found.registered_by),
             (registration.id, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", station, acme.id, person(1))
         );
         assert_eq!(open_in_scope(&context, acme.id).await.unwrap().iter().map(|found| found.id).collect::<Vec<_>>(), [registration.id]);
@@ -436,7 +437,7 @@ mod tests {
         // the revision this workspace pins, writes each of an entity's models as a row of
         // `_ankurah_entity_model` holding the model's id as bincode writes it; were that to
         // change, the trigger would not be made, or would refuse nothing, and the test fail.
-        let grant: String = bincode::serialize(&context.resolve_model_id::<LegacyNodeGrant>().await.unwrap())
+        let grant: String = bincode::serialize(&context.resolve_model_id::<NodeGrant>().await.unwrap())
             .unwrap()
             .iter()
             .map(|byte| format!("{byte:02X}"))

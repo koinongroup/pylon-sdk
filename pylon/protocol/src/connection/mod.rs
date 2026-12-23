@@ -2,21 +2,21 @@
 //! each side sends, their answers, the refusal either side may give instead, and why a registry
 //! closes a station's connection.
 //!
-//! A station's connection to its registry speaks version 1 (`to_server`, `to_station`), as Pylon
-//! 0.1.0 does, in JSON, or version 2 (`to_registry`, `from_registry`); a party's own connection to
-//! a station speaks the direct path's requests (`direct`). Every message of version 2 and the
-//! direct path is an envelope of the Koinon Commons' components (`envelope`), and a request for a
+//! A station's connection to its registry uses JSON (`to_server`, `to_station`) or signed
+//! streams (`to_registry`, `from_registry`). A party's own connection to
+//! a station speaks the direct path's requests (`direct`). Every message of version 3 and the
+//! direct path is an Ankurah Stream of Koinon Commons components, and a request for a
 //! job is the same on both (`job_request`). Each kind of connection carries one request to a
 //! stream, in a frame, and its reply on the same stream.
 
 mod close;
 mod direct;
 pub(crate) mod envelope;
+#[cfg(test)]
+mod fixtures;
 mod frame;
 mod from_registry;
 mod job_request;
-#[cfg(test)]
-mod pylon_0_1_0;
 mod reply;
 mod rows;
 mod to_registry;
@@ -25,7 +25,7 @@ mod to_station;
 
 pub use close::CloseCode;
 pub use direct::{DeviceListing, DirectRequest, Paired};
-pub use envelope::{request_id, response_id, EnvelopeRefused, InEnvelope};
+pub use envelope::{request_id, response_id, EnvelopeRefused, InEnvelope, Received};
 pub use frame::{
     read_frame, read_frame_bytes, write_frame, write_frame_bytes, FrameError, MAX_DOCUMENT_LEN, MAX_ENVELOPE_TO_STATION_LEN, MAX_REPLY_LEN,
     MAX_REQUEST_TO_REGISTRY_LEN, MAX_REQUEST_TO_SERVER_LEN, MAX_REQUEST_TO_STATION_LEN,

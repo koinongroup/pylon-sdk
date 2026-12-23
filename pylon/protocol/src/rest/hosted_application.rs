@@ -2,10 +2,7 @@ use super::SignedStatement;
 use crate::connection::envelope::malformed;
 use crate::{authority::ApplicationKey, EnvelopeRefused, Name};
 use ankurah::{property::Ref, EntityId};
-use ankurah_commons::{
-    envelope::{Envelope, Identity, Signature},
-    identity::{KeyOwnership, Principal, PrincipalKind},
-};
+use ankurah_commons::identity::{KeyOwnership, Principal, PrincipalKind};
 use iroh_base::SecretKey;
 use koinon_commons::authority::{HostName, Hosting};
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,9 +19,9 @@ impl HostedApplication {
             return Err(malformed("endorsement key differs from declared ownership"));
         }
         self.check_name().map_err(malformed)?;
-        let signer = Identity::Ed25519(*key.public().as_bytes());
-        let mut envelope = Envelope::of(
-            self.application,
+        let content = crate::connection::envelope::signed(
+            key,
+            Some(self.application),
             (
                 Principal { kind: PrincipalKind::Application, handle: self.address.clone(), display_name: self.name.as_str().into() },
                 KeyOwnership { key: ankurah_commons::property::Identity::Ed25519(*key.public().as_bytes()) },
@@ -34,10 +31,8 @@ impl HostedApplication {
                     address: HostName::from_typed(&self.address).map_err(malformed)?,
                 },
             ),
-        )
-        .map_err(malformed)?;
-        envelope.add_signature(&signer, &Signature::Ed25519(key.sign(&envelope.signed_bytes(&signer)).to_bytes())).map_err(malformed)?;
-        Ok(SignedStatement::of(&envelope))
+        )?;
+        Ok(SignedStatement { content })
     }
     /// Discovery is a signed offer for the person's approval, not a grant or an imported ownership event.
     pub fn check(endorsement: &SignedStatement, registry: EntityId) -> Result<Self, Unendorsed> {
@@ -45,10 +40,10 @@ impl HostedApplication {
         let application = envelope.entity_id().ok_or_else(|| malformed("hosting lacks application entity id"))?;
         let (principal, ownership, hosting) = envelope.get::<(Principal, KeyOwnership, Hosting)>().map_err(EnvelopeRefused::from)?;
         let ankurah_commons::property::Identity::Ed25519(bytes) = ownership.key;
-        if !envelope.is_signed_by(&Identity::Ed25519(bytes)) {
+        if envelope.graph().require_final_signature(&bytes).is_err() {
             return Err(Unendorsed::BadSignature);
         }
-        if hosting.registry.id() != registry {
+        if hosting.registry.id().map_err(malformed)? != registry {
             return Err(Unendorsed::OtherRegistry);
         }
         if principal.kind != PrincipalKind::Application || principal.display_name != hosting.name.as_str() {

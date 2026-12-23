@@ -2,11 +2,11 @@
 
 mod api_error;
 mod api_keys;
+#[cfg(test)]
+mod fixtures;
 mod hosted_application;
 mod new_scope;
 mod print_request;
-#[cfg(test)]
-mod pylon_0_1_0;
 mod routes;
 mod scope_listing;
 mod session;

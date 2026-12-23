@@ -1,14 +1,17 @@
 //! Scope records and their graph membership, projected into the existing scope picker.
 
 use crate::{
-    reach::{subscope_kind, ScopeGraph},
-    records::{get, is_closed, now, query, stage, StoreError},
+    reach::ScopeGraph,
+    records::{get, is_closed, now, query, StoreError},
 };
-use ankurah::{model::Mutable, property::Ref, transaction::Transaction, Context, EntityId, View};
-use ankurah_commons::{graph::DynEdge, records::Created};
+use ankurah::{property::Ref, transaction::Transaction, Context, EntityId, View};
+use ankurah_commons::{
+    graph::DynEdge,
+    records::{Created, Title},
+};
 use koinon_pylon_model::{
-    access::{Membership, MembershipView},
-    registry::{Scope, ScopeMember, ScopeMemberView, ScopeView},
+    access::Membership,
+    registry::{subscope_kind, Scope, ScopeMember},
 };
 use koinon_pylon_protocol::Name;
 use std::collections::BTreeMap;
@@ -30,19 +33,19 @@ pub(crate) struct Reached {
 
 impl Reached {
     pub fn holds(&self, member: &ScopeMember) -> bool {
-        (self.whole && member.scope.id() == self.scope.id) || self.sub_scopes.iter().any(|scope| scope.id == member.scope.id())
+        (self.whole && member.scope.id() == Ok(self.scope.id)) || self.sub_scopes.iter().any(|scope| Ok(scope.id) == member.scope.id())
     }
     pub fn is_served_by(&self, station: &ScopeMember, graph: &ScopeGraph) -> bool {
-        graph.contains(self.scope.id, station.scope.id())
+        station.scope.id().is_ok_and(|id| graph.contains(self.scope.id, id))
             && (self.whole || self.sub_scopes.iter().any(|scope| graph.serves(station, &ScopeMember { scope: scope.id.into() })))
     }
 }
 
 pub(crate) async fn memberships(context: &Context, person: EntityId) -> Result<Vec<ScopeMember>, StoreError> {
-    let found: Vec<(MembershipView, ScopeMemberView)> = context.fetch(query("principal = ?", [person.into()])?).await?;
+    let found = context.fetch::<(Membership, ScopeMember)>(query("principal = ?", [person.into()])?).await?;
     let mut memberships = Vec::new();
     for (membership, scope) in found {
-        if !is_closed(membership.entity())? {
+        if !is_closed(membership.cast())? {
             memberships.push(scope.to_model()?);
         }
     }
@@ -53,7 +56,7 @@ pub(crate) async fn reached(context: &Context, memberships: &[ScopeMember]) -> R
     let graph = ScopeGraph::load(context).await?;
     let mut reached = BTreeMap::new();
     for membership in memberships {
-        let member = membership.scope.id();
+        let member = membership.scope.id()?;
         for root in graph.roots(member) {
             let entry = reached.entry(root).or_insert_with(|| Reached {
                 scope: NamedScope { id: root, name: graph.names[&root].clone() },
@@ -81,8 +84,8 @@ pub(crate) async fn reached(context: &Context, memberships: &[ScopeMember]) -> R
 }
 
 pub(crate) async fn scope(context: &Context, id: EntityId) -> Result<Option<NamedScope>, StoreError> {
-    match get::<ScopeView>(context, id).await? {
-        Some(scope) if !is_closed(scope.entity())? => Ok(Some(NamedScope { id, name: scope.title()? })),
+    match get::<(Scope, Title)>(context, id).await? {
+        Some((scope, title)) if !is_closed(scope.cast())? => Ok(Some(NamedScope { id, name: title.title()? })),
         _ => Ok(None),
     }
 }
@@ -101,31 +104,23 @@ pub(crate) async fn sub_scopes(context: &Context, scope: EntityId) -> Result<Vec
 
 pub(crate) async fn make_scope(context: &Context, name: &Name, person: EntityId) -> Result<NamedScope, StoreError> {
     let transaction = context.begin();
-    let scope = make_scope_in(context, &transaction, name, person).await?;
+    let scope = make_scope_in(&transaction, name, person).await?;
     transaction.commit().await?;
     Ok(scope)
 }
 
-pub(super) async fn make_scope_in(
-    context: &Context,
-    transaction: &Transaction,
-    name: &Name,
-    person: EntityId,
-) -> Result<NamedScope, StoreError> {
+pub(super) async fn make_scope_in(transaction: &Transaction, name: &Name, person: EntityId) -> Result<NamedScope, StoreError> {
     let created = Created { created: now(), by: Ref::new(person) };
-    let scope = transaction.create(&Scope { title: name.to_string() }).await?;
-    stage(context, scope.entity(), &created).await?;
+    let (scope, _, _) = transaction.create(&(Scope {}, Title { title: name.to_string() }, created.clone())).await?;
     let id = scope.id();
-    let membership = transaction.create(&Membership { principal: Ref::new(person) }).await?;
-    stage(context, membership.entity(), &ScopeMember { scope: Ref::new(id) }).await?;
-    stage(context, membership.entity(), &created).await?;
+    transaction.create(&(Membership { principal: Ref::new(person) }, ScopeMember { scope: Ref::new(id) }, created)).await?;
     Ok(NamedScope { id, name: name.to_string() })
 }
 
 pub(crate) async fn make_sub_scope(context: &Context, parent: EntityId, name: &Name, person: EntityId) -> Result<NamedScope, StoreError> {
     let transaction = context.begin();
-    let scope = transaction.create(&Scope { title: name.to_string() }).await?;
-    stage(context, scope.entity(), &Created { created: now(), by: Ref::new(person) }).await?;
+    let created = Created { created: now(), by: Ref::new(person) };
+    let (scope, _, _) = transaction.create(&(Scope {}, Title { title: name.to_string() }, created)).await?;
     let id = scope.id();
     transaction.create(&DynEdge { from: id, to: parent, kind: Ref::new(subscope_kind()) }).await?;
     transaction.commit().await?;
@@ -148,8 +143,7 @@ pub(crate) mod tests {
     /// Makes `person` a member of `placement`, as an administrator would.
     pub(crate) async fn admit(context: &Context, person: EntityId, placement: ScopeMember) {
         let transaction = context.begin();
-        let membership = transaction.create(&Membership { principal: Ref::new(person) }).await.unwrap();
-        stage(context, membership.entity(), &placement).await.unwrap();
+        transaction.create(&(Membership { principal: Ref::new(person) }, placement)).await.unwrap();
         transaction.commit().await.unwrap();
     }
 

@@ -102,7 +102,7 @@ async fn a_person_who_is_a_member_is_offered_their_scopes_and_registers_where_th
     let in_east = RegistrationScope::Listed { id: scope.clone(), sub_scope: Some(east["id"].as_str().unwrap().into()) };
     station.register(&server, "person-1", in_east).await;
     let registration = crate::registry::registrations::open_for_key(&server.context, &station.key).await.unwrap().unwrap();
-    assert_eq!(registration.placement.scope.id().to_base64(), east["id"].as_str().unwrap());
+    assert_eq!(registration.placement.scope.id().unwrap().to_base64(), east["id"].as_str().unwrap());
     let (_, listing) = server.request(Method::GET, "/api/scopes", Some(&session), None).await;
     assert_eq!(listing["scopes"][0]["stations"].as_array().unwrap().len(), 0, "the station is listed once its record arrives");
 }
@@ -189,7 +189,11 @@ async fn while_a_station_is_registered_a_registration_elsewhere_or_under_another
 
     assert_eq!(station.ask::<Acknowledged>(&register(record, in_acme())).await, Reply::Answer(Acknowledged {}), "a repeat");
     let registration = crate::registry::registrations::open_for_key(&server.context, &station.key).await.unwrap().unwrap();
-    assert_eq!((registration.station, registration.placement.scope.id().to_base64()), (record, scope), "the registration is as it was");
+    assert_eq!(
+        (registration.station, registration.placement.scope.id().unwrap().to_base64()),
+        (record, scope),
+        "the registration is as it was"
+    );
 }
 
 // An acknowledgement tells the station that the grant names the person who asked. A colleague
@@ -356,19 +360,22 @@ async fn a_push_whose_event_comes_before_its_parent_is_a_bad_request() {
 }
 
 #[tokio::test]
-async fn invalid_legacy_stock_is_refused_before_any_event_is_stored() {
-    use koinon_commons::devices::DeviceView;
-    use koinon_pylon_model::migration::LegacyMedia;
+async fn zero_width_stock_is_refused_before_any_event_is_stored() {
+    use ankurah_commons::property::measure::Distance;
+    use koinon_commons::devices::Device;
+    use koinon_commons::devices::Media;
     let server = TestServer::start().await;
     let station = FakeStation::connect(&server, Answers::default()).await;
     let record =
         station.register(&server, "owner", RegistrationScope::First { name: koinon_pylon_protocol::Name::new("Shop").unwrap() }).await;
-    let invalid =
-        station.records.device_with(record, "Invalid stock", &LegacyMedia { name: "bad".into(), width: -1.0, height: None }).await;
+    let invalid = station
+        .records
+        .device_with(record, "Invalid stock", Media { name: "bad".into(), width: Distance::from_meters(0.0).unwrap(), height: None })
+        .await;
     assert_eq!(refusal_code(station.push(&[record, invalid]).await), RefusalCode::BadRequest);
-    assert!(crate::records::get::<DeviceView>(&server.context, invalid).await.unwrap().is_none());
+    assert!(crate::records::get::<Device>(&server.context, invalid).await.unwrap().is_none());
     assert!(
-        crate::records::get::<koinon_commons::devices::StationView>(&server.context, record).await.unwrap().is_none(),
+        crate::records::get::<koinon_commons::devices::Station>(&server.context, record).await.unwrap().is_none(),
         "the entire batch stays unimported"
     );
 }
